@@ -93,7 +93,10 @@ class FloatingTranslatorService : Service() {
         super.onCreate()
         isRunning = true
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        geminiClient = GeminiTranslatorClient(BuildConfig.GEMINI_API_KEY)
+        val prefs = getSharedPreferences("live_idioma_prefs", MODE_PRIVATE)
+        geminiClient = GeminiTranslatorClient(BuildConfig.GEMINI_API_KEY) {
+            prefs.getString("backendUrl", BuildConfig.BACKEND_URL) ?: BuildConfig.BACKEND_URL
+        }
         ttsSpeaker = TtsSpeaker(this)
         repository = TranscriptRepository(this)
 

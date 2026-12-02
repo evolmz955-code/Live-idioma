@@ -51,9 +51,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var navCapture: Button
     private lateinit var navArchive: Button
 
-    // Overlay settings controls
+    // Overlay & backend settings controls
     private lateinit var tvOpacityValue: TextView
     private lateinit var tvSpeechRateValue: TextView
+    private lateinit var etBackendUrl: EditText
+    private lateinit var tvBackendStatus: TextView
+    private lateinit var btnSaveBackendUrl: Button
+    private lateinit var btnTestBackendUrl: Button
 
     // Live capture controls
     private lateinit var tvCaptureStatus: TextView
@@ -128,7 +132,9 @@ class MainActivity : AppCompatActivity() {
         prefs = getSharedPreferences("live_idioma_prefs", MODE_PRIVATE)
         repository = TranscriptRepository(this)
         ttsSpeaker = TtsSpeaker(this)
-        geminiClient = GeminiTranslatorClient(BuildConfig.GEMINI_API_KEY)
+        geminiClient = GeminiTranslatorClient(BuildConfig.GEMINI_API_KEY) {
+            prefs.getString("backendUrl", BuildConfig.BACKEND_URL) ?: BuildConfig.BACKEND_URL
+        }
         audioHelper = AudioCaptureHelper(this)
 
         bindViews()
@@ -154,6 +160,10 @@ class MainActivity : AppCompatActivity() {
 
         tvOpacityValue = findViewById(R.id.tv_opacity_value)
         tvSpeechRateValue = findViewById(R.id.tv_speech_rate_value)
+        etBackendUrl = findViewById(R.id.et_backend_url)
+        tvBackendStatus = findViewById(R.id.tv_backend_status)
+        btnSaveBackendUrl = findViewById(R.id.btn_save_backend_url)
+        btnTestBackendUrl = findViewById(R.id.btn_test_backend_url)
 
         tvCaptureStatus = findViewById(R.id.tv_capture_status)
         btnMicRecord = findViewById(R.id.btn_mic_record)
@@ -294,6 +304,51 @@ class MainActivity : AppCompatActivity() {
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
         })
+
+        val savedBackendUrl = prefs.getString("backendUrl", BuildConfig.BACKEND_URL) ?: BuildConfig.BACKEND_URL
+        etBackendUrl.setText(savedBackendUrl)
+        tvBackendStatus.text = when {
+            savedBackendUrl.isNotBlank() -> "حالت بدون کلید فعال است (متصل به سرور برنامه)"
+            BuildConfig.GEMINI_API_KEY.isNotBlank() && BuildConfig.GEMINI_API_KEY != "YOUR_GEMINI_API_KEY" ->
+                "متصل با کلید Gemini بیلدشده (یا آدرس سرور Deploy شده را وارد کنید)"
+            else -> "آدرس سرور Deploy شده را وارد کنید تا بدون کلید روی گوشی ترجمه شود"
+        }
+
+        btnSaveBackendUrl.setOnClickListener {
+            val cleanUrl = etBackendUrl.text.toString().trim().trimEnd('/')
+            if (cleanUrl.isNotEmpty() && !cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+                Toast.makeText(this, "آدرس سرور باید با https:// شروع شود", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            prefs.edit().putString("backendUrl", cleanUrl).apply()
+            etBackendUrl.setText(cleanUrl)
+            tvBackendStatus.text = if (cleanUrl.isNotEmpty()) {
+                "آدرس سرور ذخیره شد؛ ترجمه بدون نیاز به کلید انجام می‌شود"
+            } else {
+                "آدرس سرور پاک شد؛ از کلید GEMINI_API_KEY بیلد استفاده می‌شود"
+            }
+            Toast.makeText(this, "تنظیمات سرور ذخیره شد", Toast.LENGTH_SHORT).show()
+        }
+
+        btnTestBackendUrl.setOnClickListener {
+            val cleanUrl = etBackendUrl.text.toString().trim().trimEnd('/')
+            if (cleanUrl.isBlank()) {
+                tvBackendStatus.text = "ابتدا آدرس سرور (https://...) را وارد کنید"
+                return@setOnClickListener
+            }
+            tvBackendStatus.text = "در حال بررسی اتصال به سرور..."
+            btnTestBackendUrl.isEnabled = false
+            uiScope.launch(Dispatchers.IO) {
+                val (ok, msg) = geminiClient.checkBackendHealth(cleanUrl)
+                withContext(Dispatchers.Main) {
+                    btnTestBackendUrl.isEnabled = true
+                    tvBackendStatus.text = msg
+                    if (ok) {
+                        prefs.edit().putString("backendUrl", cleanUrl).apply()
+                    }
+                }
+            }
+        }
     }
 
     private fun notifyServicePrefsChanged() {

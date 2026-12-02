@@ -29,6 +29,7 @@ jobs:
       - name: Assemble Debug APK
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
         run: |
           PROJECT_DIR=$(find . -maxdepth 3 -name "settings.gradle.kts" -printf '%h\n' 2>/dev/null | head -n 1)
           if [ -n "$PROJECT_DIR" ]; then

@@ -106,7 +106,7 @@ async function startServer() {
         .join('\n');
 
       let rawText = '';
-      const multimodalModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
+      const multimodalModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'gemini-2.5-flash'] as const;
       let lastErr: unknown;
 
       for (const model of multimodalModels) {

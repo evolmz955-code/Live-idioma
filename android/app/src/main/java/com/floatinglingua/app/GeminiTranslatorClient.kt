@@ -20,18 +20,52 @@ sealed class TranslationOutcome {
     data class Error(val message: String) : TranslationOutcome()
 }
 
-class GeminiTranslatorClient(private val apiKey: String) {
+class GeminiTranslatorClient(
+    private val apiKey: String,
+    private val backendUrlProvider: () -> String = { "" }
+) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
         .build()
 
-    private val modelOrder = listOf("gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-2.5-flash")
+    // gemini-2.5-flash پشتیبانی پایدار از صوت روی کلیدهای استاندارد Google AI Studio دارد
+    private val modelOrder = listOf("gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-4-hydrogen")
+
+    fun checkBackendHealth(rawUrl: String): Pair<Boolean, String> {
+        val baseUrl = rawUrl.trim().trim('"', '\'').trimEnd('/')
+        if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://")) {
+            return false to "آدرس سرور باید با https:// شروع شود"
+        }
+        val request = Request.Builder()
+            .url("$baseUrl/api/health")
+            .get()
+            .build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                val raw = response.body?.string() ?: ""
+                val contentType = response.header("Content-Type") ?: ""
+                if (contentType.contains("text/html", ignoreCase = true) || raw.trimStart().startsWith("<")) {
+                    return@use false to "این لینک عمومی نیست یا نیاز به Deploy دارد (کد ${response.code})"
+                }
+                if (!response.isSuccessful) {
+                    return@use false to "پاسخ نامعتبر از سرور (${response.code})"
+                }
+                val json = JSONObject(raw)
+                val ok = json.optBoolean("ok", false)
+                val hasKey = json.optBoolean("hasKey", false)
+                when {
+                    ok && hasKey -> true to "متصل شد! سرور فعال و آماده ترجمه بدون کلید است"
+                    ok && !hasKey -> false to "سرور روشن است اما کلید GEMINI_API_KEY در سرور تنظیم نشده"
+                    else -> false to "سرور آماده نیست"
+                }
+            }
+        } catch (e: Exception) {
+            false to "خطا در اتصال به سرور: ${e.localizedMessage ?: "بررسی اینترنت"}"
+        }
+    }
 
     fun transcribeAndTranslate(audioBytes: ByteArray, mimeType: String = "audio/wav"): TranslationOutcome {
-        if (apiKey.isBlank() || apiKey == "YOUR_GEMINI_API_KEY") {
-            return TranslationOutcome.Error("کلید GEMINI_API_KEY در GitHub Secrets ثبت نشده")
-        }
         if (audioBytes.size > 14 * 1024 * 1024) {
             return TranslationOutcome.Error("حجم فایل صوتی باید کمتر از ۱۴ مگابایت باشد")
         }
@@ -43,8 +77,27 @@ class GeminiTranslatorClient(private val apiKey: String) {
                 else -> it.ifBlank { "audio/wav" }
             }
         }
-
         val base64Audio = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
+
+        val cleanBackendUrl = backendUrlProvider().trim().trim('"', '\'').trimEnd('/')
+        val cleanKey = apiKey.trim().trim('"', '\'')
+        val hasValidKey = cleanKey.isNotBlank() && cleanKey != "YOUR_GEMINI_API_KEY"
+
+        var backendError: String? = null
+        if (cleanBackendUrl.startsWith("http://") || cleanBackendUrl.startsWith("https://")) {
+            when (val proxyResult = transcribeViaBackend(cleanBackendUrl, base64Audio, normalizedMime)) {
+                is TranslationOutcome.Success -> return proxyResult
+                is TranslationOutcome.Error -> backendError = proxyResult.message
+            }
+        }
+
+        if (!hasValidKey) {
+            return TranslationOutcome.Error(
+                backendError
+                    ?: "برای ترجمه، لینک سرور Deploy شده را در اپ وارد کنید یا GEMINI_API_KEY معتبر در GitHub Secrets ثبت کنید"
+            )
+        }
+
         val prompt = """
             Listen to this short video or voice audio clip in ANY spoken language.
             Return JSON with keys: detectedLanguage (in Persian), spanish (natural Spanish text), persian (fluent Persian translation).
@@ -67,10 +120,10 @@ class GeminiTranslatorClient(private val apiKey: String) {
             })
         }
 
-        var lastError = "خطا در ارتباط با هوش مصنوعی"
+        var lastError = backendError ?: "خطا در ارتباط با هوش مصنوعی"
         for (model in modelOrder) {
             val endpoint =
-                "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+                "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$cleanKey"
             val request = Request.Builder()
                 .url(endpoint)
                 .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
@@ -80,16 +133,38 @@ class GeminiTranslatorClient(private val apiKey: String) {
                 client.newCall(request).execute().use { response ->
                     val raw = response.body?.string() ?: ""
                     if (!response.isSuccessful) {
-                        lastError = when (response.code) {
-                            400, 403 -> "کلید Gemini نامعتبر است (${response.code})"
-                            404 -> {
-                                lastError = "مدل $model یافت نشد"
-                                return@use
-                            }
-                            429 -> "سقف درخواست Gemini موقتاً پر شد (429)"
-                            else -> "خطای سرور ترجمه (${response.code})"
+                        val errObj = try {
+                            JSONObject(raw).optJSONObject("error")
+                        } catch (_: Exception) {
+                            null
                         }
-                        return TranslationOutcome.Error(lastError)
+                        val errStatus = errObj?.optString("status", "") ?: ""
+                        val errMsg = errObj?.optString("message", "") ?: ""
+                        val lower = "$errStatus $errMsg".lowercase()
+
+                        val isKeyProblem = lower.contains("api key") ||
+                            lower.contains("api_key_invalid") ||
+                            lower.contains("permission_denied") ||
+                            lower.contains("blocked") ||
+                            response.code == 401 ||
+                            (response.code == 403 && !lower.contains("model"))
+
+                        if (isKeyProblem) {
+                            val hint = errMsg.take(80).ifBlank { "کلید منقضی یا محدود شده" }
+                            return TranslationOutcome.Error("کلید Gemini نامعتبر یا محدود شده است (${response.code}): $hint")
+                        }
+
+                        if (response.code == 404 || response.code == 400) {
+                            lastError = "مدل $model پشتیبانی نشد (${response.code})"
+                            return@use
+                        }
+
+                        if (response.code == 429) {
+                            return TranslationOutcome.Error("سقف درخواست Gemini موقتاً پر شد (429)")
+                        }
+
+                        lastError = "خطای سرور ترجمه (${response.code})"
+                        return@use
                     }
 
                     val root = JSONObject(raw)
@@ -120,5 +195,72 @@ class GeminiTranslatorClient(private val apiKey: String) {
             }
         }
         return TranslationOutcome.Error(lastError)
+    }
+
+    private fun transcribeViaBackend(
+        baseUrl: String,
+        base64Audio: String,
+        mimeType: String
+    ): TranslationOutcome {
+        val payload = JSONObject().apply {
+            put("audioBase64", base64Audio)
+            put("mimeType", mimeType)
+            put("sourceHint", "Android")
+        }
+        val request = Request.Builder()
+            .url("$baseUrl/api/transcribe-translate")
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        return try {
+            client.newCall(request).execute().use { response ->
+                val raw = response.body?.string() ?: ""
+                val contentType = response.header("Content-Type") ?: ""
+                if (contentType.contains("text/html", ignoreCase = true) || raw.trimStart().startsWith("<")) {
+                    return@use TranslationOutcome.Error(
+                        "لینک سرور عمومی نیست یا هنوز Deploy نشده است (${response.code})"
+                    )
+                }
+                if (!response.isSuccessful) {
+                    val serverErr = try {
+                        JSONObject(raw).optString("error", "")
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    return@use TranslationOutcome.Error(
+                        serverErr.ifBlank { "خطای سرور ترجمه (${response.code})" }
+                    )
+                }
+
+                val root = JSONObject(raw)
+                val detected = root.optString("detectedLanguage", "خودکار")
+                val segments = root.optJSONArray("segments")
+                val spanishList = mutableListOf<String>()
+                val persianList = mutableListOf<String>()
+
+                if (segments != null) {
+                    for (i in 0 until segments.length()) {
+                        val seg = segments.optJSONObject(i) ?: continue
+                        val es = seg.optString("spanish", "").trim()
+                        val fa = seg.optString("persian", "").trim()
+                        if (es.isNotEmpty()) spanishList.add(es)
+                        if (fa.isNotEmpty()) persianList.add(fa)
+                    }
+                }
+
+                val spanishText = spanishList.joinToString("\n").ifBlank { root.optString("spanish", "") }
+                val persianText = persianList.joinToString("\n").ifBlank { root.optString("persian", "") }
+
+                TranslationOutcome.Success(
+                    BilingualCaption(
+                        detectedLanguage = detected,
+                        spanish = spanishText,
+                        persian = persianText
+                    )
+                )
+            }
+        } catch (_: Exception) {
+            TranslationOutcome.Error("اتصال به سرور برنامه برقرار نشد")
+        }
     }
 }
