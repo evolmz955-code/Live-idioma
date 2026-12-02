@@ -1,0 +1,55 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-persian: "Vazirmatn", system-ui, sans-serif;
+    --font-latin: "Plus Jakarta Sans", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", monospace;
+  }
+
+  html {
+    font-family: var(--font-persian);
+    background-color: #090b10;
+    color: #f1f5f9;
+  }
+
+  .font-latin {
+    font-family: var(--font-latin);
+  }
+
+  .font-mono-code {
+    font-family: var(--font-mono);
+  }
+
+  p,
+  .select-text {
+    user-select: text;
+    -webkit-user-select: text;
+    -webkit-touch-callout: default;
+  }
+
+  ::selection {
+    background-color: rgba(56, 189, 248, 0.35);
+    color: #f8fafc;
+  }
+}
+
+/* Subtle custom scrollbars for floating caption window and code inspector */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}

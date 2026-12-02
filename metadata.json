@@ -1,0 +1,6 @@
+{
+  "name": "شناورزبان | FloatingLingua",
+  "description": "مترجم شناور ویدیو برای اندروید و وب: تبدیل همزمان گفتار هر زبان به متن اسپانیایی و ترجمه فارسی، روخوانی دوزبانه، کپی و ذخیره خودکار",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
