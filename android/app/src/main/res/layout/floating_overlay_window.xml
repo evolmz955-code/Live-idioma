@@ -1,0 +1,164 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content">
+
+    <!-- حباب جمع‌شونده شناور -->
+    <FrameLayout
+        android:id="@+id/floating_bubble"
+        android:layout_width="54dp"
+        android:layout_height="54dp"
+        android:background="@drawable/glass_overlay_bg"
+        android:visibility="gone"
+        android:clickable="true"
+        android:focusable="true">
+
+        <ImageView
+            android:layout_width="26dp"
+            android:layout_height="26dp"
+            android:layout_gravity="center"
+            android:src="@android:drawable/ic_btn_speak_now"
+            android:tint="#38BDF8" />
+    </FrameLayout>
+
+    <!-- پنجره شناور شیشه‌ای تیره روی ویدیو -->
+    <LinearLayout
+        android:id="@+id/floating_panel"
+        android:layout_width="320dp"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="@drawable/glass_overlay_bg"
+        android:padding="12dp">
+
+        <LinearLayout
+            android:id="@+id/drag_handle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingBottom="8dp">
+
+            <TextView
+                android:id="@+id/tv_detected_lang"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="در حال گوش دادن..."
+                android:textColor="#38BDF8"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <ImageButton
+                android:id="@+id/btn_minimize"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="@android:color/transparent"
+                android:src="@android:drawable/arrow_down_float"
+                android:tint="#CBD5E1" />
+
+            <ImageButton
+                android:id="@+id/btn_close"
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:background="@android:color/transparent"
+                android:src="@android:drawable/ic_menu_close_clear_cancel"
+                android:tint="#F87171" />
+        </LinearLayout>
+
+        <ScrollView
+            android:id="@+id/caption_scroll"
+            android:layout_width="match_parent"
+            android:layout_height="150dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/tv_spanish_caption"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Esperando audio del video..."
+                    android:textColor="#F8FAFC"
+                    android:textDirection="ltr"
+                    android:textIsSelectable="true"
+                    android:textSize="14sp" />
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginVertical="8dp"
+                    android:background="#26FFFFFF" />
+
+                <TextView
+                    android:id="@+id/tv_persian_caption"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="در انتظار صدای ویدیو..."
+                    android:textColor="#BAE6FD"
+                    android:textDirection="rtl"
+                    android:textIsSelectable="true"
+                    android:textSize="14sp" />
+            </LinearLayout>
+        </ScrollView>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:id="@+id/resize_handle"
+                android:layout_width="28dp"
+                android:layout_height="28dp"
+                android:contentDescription="تغییر اندازه پنجره"
+                android:padding="4dp"
+                android:src="@android:drawable/ic_menu_crop"
+                android:tint="#94A3B8" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <ImageButton
+                android:id="@+id/btn_pause_translate"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="توقف یا ادامه ترجمه"
+                android:src="@android:drawable/ic_media_pause"
+                android:tint="#FBBF24" />
+
+            <ImageButton
+                android:id="@+id/btn_speak_es"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="خواندن اسپانیایی"
+                android:src="@android:drawable/ic_lock_silent_mode_off"
+                android:tint="#38BDF8" />
+
+            <ImageButton
+                android:id="@+id/btn_copy"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="کپی متن"
+                android:src="@android:drawable/ic_menu_edit"
+                android:tint="#E2E8F0" />
+
+            <ImageButton
+                android:id="@+id/btn_save"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="ذخیره در برنامه"
+                android:src="@android:drawable/ic_menu_save"
+                android:tint="#34D399" />
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>
