@@ -33,11 +33,12 @@ class AudioCaptureHelper(
             .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
             .build()
 
-        val minBuf = AudioRecord.getMinBufferSize(
+        val rawMinBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
+        val minBuf = if (rawMinBuf > 0) rawMinBuf else 4096
 
         val recorder = AudioRecord.Builder()
             .setAudioFormat(audioFormat)
@@ -55,8 +56,11 @@ class AudioCaptureHelper(
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (read > 0) pcmStream.write(buffer, 0, read)
             }
-            recorder.stop()
-            wrapPcmAsWav(pcmStream.toByteArray(), sampleRate, 1, 16)
+            if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                recorder.stop()
+            }
+            val pcmBytes = pcmStream.toByteArray()
+            if (pcmBytes.isEmpty()) null else wrapPcmAsWav(pcmBytes, sampleRate, 1, 16)
         } catch (_: Exception) {
             null
         } finally {

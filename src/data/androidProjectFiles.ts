@@ -30,7 +30,9 @@ import android.graphics.PixelFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -74,6 +76,12 @@ class FloatingTranslatorService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var captureJob: Job? = null
     private var mediaProjection: MediaProjection? = null
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            captureJob?.cancel()
+            mediaProjection = null
+        }
+    }
 
     private lateinit var bubbleView: View
     private lateinit var panelView: View
@@ -137,7 +145,9 @@ class FloatingTranslatorService : Service() {
         if (resultCode == Activity.RESULT_OK && resultData != null) {
             val projectionManager =
                 getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mediaProjection = projectionManager.getMediaProjection(resultCode, resultData)
+            val projection = projectionManager.getMediaProjection(resultCode, resultData)
+            projection?.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+            mediaProjection = projection
             startLiveAudioTranslationLoop()
         }
 
@@ -337,17 +347,26 @@ class FloatingTranslatorService : Service() {
                 }
                 val wavBytes = captureHelper.recordChunkWav(durationMs = 4500L)
                 if (wavBytes != null && !isTranslationPaused) {
-                    val result = geminiClient.transcribeAndTranslate(wavBytes)
-                    if (result != null && result.spanish.isNotBlank() && !isTranslationPaused) {
-                        withContext(Dispatchers.Main) {
-                            latestSpanish = (latestSpanish + "\\n" + result.spanish).trim()
-                            latestPersian = (latestPersian + "\\n" + result.persian).trim()
-                            lastDetectedLanguage = result.detectedLanguage
-                            tvDetectedLang.text = result.detectedLanguage
-                            tvSpanish.text = latestSpanish
-                            tvPersian.text = latestPersian
-                            captionScroll.post {
-                                captionScroll.fullScroll(View.FOCUS_DOWN)
+                    when (val outcome = geminiClient.transcribeAndTranslate(wavBytes)) {
+                        is TranslationOutcome.Success -> {
+                            val result = outcome.caption
+                            if (result.spanish.isNotBlank() && !isTranslationPaused) {
+                                withContext(Dispatchers.Main) {
+                                    latestSpanish = (latestSpanish + "\\n" + result.spanish).trim()
+                                    latestPersian = (latestPersian + "\\n" + result.persian).trim()
+                                    lastDetectedLanguage = result.detectedLanguage
+                                    tvDetectedLang.text = result.detectedLanguage
+                                    tvSpanish.text = latestSpanish
+                                    tvPersian.text = latestPersian
+                                    captionScroll.post {
+                                        captionScroll.fullScroll(View.FOCUS_DOWN)
+                                    }
+                                }
+                            }
+                        }
+                        is TranslationOutcome.Error -> {
+                            withContext(Dispatchers.Main) {
+                                tvDetectedLang.text = outcome.message
                             }
                         }
                     }
@@ -413,6 +432,7 @@ class FloatingTranslatorService : Service() {
         super.onDestroy()
         captureJob?.cancel()
         serviceScope.cancel()
+        mediaProjection?.unregisterCallback(projectionCallback)
         mediaProjection?.stop()
         ttsSpeaker.shutdown()
         if (::overlayView.isInitialized && overlayView.isAttachedToWindow) {
@@ -587,11 +607,12 @@ class AudioCaptureHelper(
             .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
             .build()
 
-        val minBuf = AudioRecord.getMinBufferSize(
+        val rawMinBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
+        val minBuf = if (rawMinBuf > 0) rawMinBuf else 4096
 
         val recorder = AudioRecord.Builder()
             .setAudioFormat(audioFormat)
@@ -609,8 +630,11 @@ class AudioCaptureHelper(
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (read > 0) pcmStream.write(buffer, 0, read)
             }
-            recorder.stop()
-            wrapPcmAsWav(pcmStream.toByteArray(), sampleRate, 1, 16)
+            if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                recorder.stop()
+            }
+            val pcmBytes = pcmStream.toByteArray()
+            if (pcmBytes.isEmpty()) null else wrapPcmAsWav(pcmBytes, sampleRate, 1, 16)
         } catch (_: Exception) {
             null
         } finally {
@@ -662,17 +686,25 @@ data class BilingualCaption(
     val persian: String
 )
 
+sealed class TranslationOutcome {
+    data class Success(val caption: BilingualCaption) : TranslationOutcome()
+    data class Error(val message: String) : TranslationOutcome()
+}
+
 class GeminiTranslatorClient(private val apiKey: String) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
-    fun transcribeAndTranslate(wavBytes: ByteArray): BilingualCaption? {
-        val base64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
-        val endpoint =
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=$apiKey"
+    private val modelOrder = listOf("gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-2.5-flash")
 
+    fun transcribeAndTranslate(wavBytes: ByteArray): TranslationOutcome {
+        if (apiKey.isBlank() || apiKey == "YOUR_GEMINI_API_KEY") {
+            return TranslationOutcome.Error("کلید GEMINI_API_KEY در GitHub Secrets ثبت نشده")
+        }
+
+        val base64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
         val prompt = """
             Listen to this short video audio clip in ANY spoken language.
             Return JSON with keys: detectedLanguage (in Persian), spanish (natural Spanish text), persian (fluent Persian translation).
@@ -695,31 +727,59 @@ class GeminiTranslatorClient(private val apiKey: String) {
             })
         }
 
-        val request = Request.Builder()
-            .url(endpoint)
-            .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
-            .build()
+        var lastError = "خطا در ارتباط با هوش مصنوعی"
+        for (model in modelOrder) {
+            val endpoint =
+                "https://generativelanguage.googleapis.com/v1beta/models/\$model:generateContent?key=\$apiKey"
+            val request = Request.Builder()
+                .url(endpoint)
+                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+                .build()
 
-        return try {
-            client.newCall(request).execute().use { response ->
-                val raw = response.body?.string() ?: return null
-                val root = JSONObject(raw)
-                val text = root.getJSONArray("candidates")
-                    .getJSONObject(0)
-                    .getJSONObject("content")
-                    .getJSONArray("parts")
-                    .getJSONObject(0)
-                    .getString("text")
-                val parsed = JSONObject(text)
-                BilingualCaption(
-                    detectedLanguage = parsed.optString("detectedLanguage", "خودکار"),
-                    spanish = parsed.optString("spanish", ""),
-                    persian = parsed.optString("persian", "")
-                )
+            try {
+                client.newCall(request).execute().use { response ->
+                    val raw = response.body?.string() ?: ""
+                    if (!response.isSuccessful) {
+                        lastError = when (response.code) {
+                            400, 403 -> "کلید Gemini نامعتبر است (\${response.code})"
+                            404 -> {
+                                lastError = "مدل \$model یافت نشد"
+                                return@use
+                            }
+                            429 -> "سقف درخواست Gemini موقتاً پر شد (429)"
+                            else -> "خطای سرور ترجمه (\${response.code})"
+                        }
+                        return TranslationOutcome.Error(lastError)
+                    }
+
+                    val root = JSONObject(raw)
+                    val rawText = root.getJSONArray("candidates")
+                        .getJSONObject(0)
+                        .getJSONObject("content")
+                        .getJSONArray("parts")
+                        .getJSONObject(0)
+                        .getString("text")
+                    val startIdx = rawText.indexOf('{')
+                    val endIdx = rawText.lastIndexOf('}')
+                    val jsonBody = if (startIdx >= 0 && endIdx >= startIdx) {
+                        rawText.substring(startIdx, endIdx + 1)
+                    } else {
+                        rawText
+                    }
+                    val parsed = JSONObject(jsonBody)
+                    return TranslationOutcome.Success(
+                        BilingualCaption(
+                            detectedLanguage = parsed.optString("detectedLanguage", "خودکار"),
+                            spanish = parsed.optString("spanish", ""),
+                            persian = parsed.optString("persian", "")
+                        )
+                    )
+                }
+            } catch (_: Exception) {
+                lastError = "خطا در اتصال اینترنت یا پردازش پاسخ"
             }
-        } catch (_: Exception) {
-            null
         }
+        return TranslationOutcome.Error(lastError)
     }
 }
 `,

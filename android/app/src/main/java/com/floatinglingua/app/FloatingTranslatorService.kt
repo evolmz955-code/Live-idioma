@@ -15,7 +15,9 @@ import android.graphics.PixelFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -59,6 +61,12 @@ class FloatingTranslatorService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var captureJob: Job? = null
     private var mediaProjection: MediaProjection? = null
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            captureJob?.cancel()
+            mediaProjection = null
+        }
+    }
 
     private lateinit var bubbleView: View
     private lateinit var panelView: View
@@ -122,7 +130,9 @@ class FloatingTranslatorService : Service() {
         if (resultCode == Activity.RESULT_OK && resultData != null) {
             val projectionManager =
                 getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mediaProjection = projectionManager.getMediaProjection(resultCode, resultData)
+            val projection = projectionManager.getMediaProjection(resultCode, resultData)
+            projection?.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+            mediaProjection = projection
             startLiveAudioTranslationLoop()
         }
 
@@ -322,17 +332,26 @@ class FloatingTranslatorService : Service() {
                 }
                 val wavBytes = captureHelper.recordChunkWav(durationMs = 4500L)
                 if (wavBytes != null && !isTranslationPaused) {
-                    val result = geminiClient.transcribeAndTranslate(wavBytes)
-                    if (result != null && result.spanish.isNotBlank() && !isTranslationPaused) {
-                        withContext(Dispatchers.Main) {
-                            latestSpanish = (latestSpanish + "\n" + result.spanish).trim()
-                            latestPersian = (latestPersian + "\n" + result.persian).trim()
-                            lastDetectedLanguage = result.detectedLanguage
-                            tvDetectedLang.text = result.detectedLanguage
-                            tvSpanish.text = latestSpanish
-                            tvPersian.text = latestPersian
-                            captionScroll.post {
-                                captionScroll.fullScroll(View.FOCUS_DOWN)
+                    when (val outcome = geminiClient.transcribeAndTranslate(wavBytes)) {
+                        is TranslationOutcome.Success -> {
+                            val result = outcome.caption
+                            if (result.spanish.isNotBlank() && !isTranslationPaused) {
+                                withContext(Dispatchers.Main) {
+                                    latestSpanish = (latestSpanish + "\n" + result.spanish).trim()
+                                    latestPersian = (latestPersian + "\n" + result.persian).trim()
+                                    lastDetectedLanguage = result.detectedLanguage
+                                    tvDetectedLang.text = result.detectedLanguage
+                                    tvSpanish.text = latestSpanish
+                                    tvPersian.text = latestPersian
+                                    captionScroll.post {
+                                        captionScroll.fullScroll(View.FOCUS_DOWN)
+                                    }
+                                }
+                            }
+                        }
+                        is TranslationOutcome.Error -> {
+                            withContext(Dispatchers.Main) {
+                                tvDetectedLang.text = outcome.message
                             }
                         }
                     }
@@ -398,6 +417,7 @@ class FloatingTranslatorService : Service() {
         super.onDestroy()
         captureJob?.cancel()
         serviceScope.cancel()
+        mediaProjection?.unregisterCallback(projectionCallback)
         mediaProjection?.stop()
         ttsSpeaker.shutdown()
         if (::overlayView.isInitialized && overlayView.isAttachedToWindow) {
