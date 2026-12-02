@@ -49,9 +49,12 @@ class FloatingTranslatorService : Service() {
         const val NOTIFICATION_ID = 1001
         const val ACTION_START = "com.liveidioma.ACTION_START"
         const val ACTION_TOGGLE_PAUSE = "com.liveidioma.ACTION_TOGGLE_PAUSE"
+        const val ACTION_REFRESH_PREFS = "com.liveidioma.ACTION_REFRESH_PREFS"
         const val ACTION_STOP = "com.liveidioma.ACTION_STOP"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
+        @Volatile
+        var isRunning = false
     }
 
     private lateinit var windowManager: WindowManager
@@ -88,6 +91,7 @@ class FloatingTranslatorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         geminiClient = GeminiTranslatorClient(BuildConfig.GEMINI_API_KEY)
         ttsSpeaker = TtsSpeaker(this)
@@ -104,6 +108,21 @@ class FloatingTranslatorService : Service() {
         }
         if (intent?.action == ACTION_TOGGLE_PAUSE) {
             toggleTranslationPause()
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_REFRESH_PREFS) {
+            val prefs = getSharedPreferences("live_idioma_prefs", MODE_PRIVATE)
+            val savedColor = prefs.getString("bgColor", "#090B10") ?: "#090B10"
+            val savedOpacity = prefs.getInt("opacity", 82)
+            val savedRate = prefs.getFloat("speechRate", 0.85f)
+            val widthDp = prefs.getInt("windowWidthDp", 320)
+            val captionHeightDp = prefs.getInt("captionHeightDp", 155)
+            applyWindowAppearance(savedColor, savedOpacity)
+            applyWindowSize(widthDp, captionHeightDp)
+            ttsSpeaker.setRate(savedRate)
+            if (::overlayView.isInitialized && overlayView.isAttachedToWindow) {
+                windowManager.updateViewLayout(overlayView, layoutParams)
+            }
             return START_STICKY
         }
 
@@ -180,7 +199,10 @@ class FloatingTranslatorService : Service() {
         val savedColor = prefs.getString("bgColor", "#090B10") ?: "#090B10"
         val savedOpacity = prefs.getInt("opacity", 82)
         val savedRate = prefs.getFloat("speechRate", 0.85f)
+        val widthDp = prefs.getInt("windowWidthDp", 320)
+        val captionHeightDp = prefs.getInt("captionHeightDp", 155)
         applyWindowAppearance(savedColor, savedOpacity)
+        applyWindowSize(widthDp, captionHeightDp)
         ttsSpeaker.setRate(savedRate)
 
         bubbleView.setOnClickListener {
@@ -312,6 +334,17 @@ class FloatingTranslatorService : Service() {
         panelView.background = drawable
     }
 
+    private fun applyWindowSize(widthDp: Int, captionHeightDp: Int) {
+        val density = resources.displayMetrics.density
+        val panelLp = panelView.layoutParams
+        panelLp.width = (widthDp.coerceIn(240, 420) * density).toInt()
+        panelView.layoutParams = panelLp
+
+        val scrollLp = captionScroll.layoutParams
+        scrollLp.height = (captionHeightDp.coerceIn(100, 300) * density).toInt()
+        captionScroll.layoutParams = scrollLp
+    }
+
     private fun toggleCollapse(collapse: Boolean) {
         isCollapsedToBubble = collapse
         bubbleView.visibility = if (collapse) View.VISIBLE else View.GONE
@@ -415,6 +448,7 @@ class FloatingTranslatorService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isRunning = false
         captureJob?.cancel()
         serviceScope.cancel()
         mediaProjection?.unregisterCallback(projectionCallback)

@@ -14,11 +14,11 @@
         android:focusable="true">
 
         <ImageView
-            android:layout_width="26dp"
-            android:layout_height="26dp"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
             android:layout_gravity="center"
-            android:src="@android:drawable/ic_btn_speak_now"
-            android:tint="#38BDF8" />
+            android:scaleType="centerCrop"
+            android:src="@drawable/app_logo" />
     </FrameLayout>
 
     <!-- پنجره شناور شیشه‌ای تیره روی ویدیو -->

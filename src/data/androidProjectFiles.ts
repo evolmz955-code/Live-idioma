@@ -64,9 +64,12 @@ class FloatingTranslatorService : Service() {
         const val NOTIFICATION_ID = 1001
         const val ACTION_START = "com.liveidioma.ACTION_START"
         const val ACTION_TOGGLE_PAUSE = "com.liveidioma.ACTION_TOGGLE_PAUSE"
+        const val ACTION_REFRESH_PREFS = "com.liveidioma.ACTION_REFRESH_PREFS"
         const val ACTION_STOP = "com.liveidioma.ACTION_STOP"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
+        @Volatile
+        var isRunning = false
     }
 
     private lateinit var windowManager: WindowManager
@@ -103,6 +106,7 @@ class FloatingTranslatorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         geminiClient = GeminiTranslatorClient(BuildConfig.GEMINI_API_KEY)
         ttsSpeaker = TtsSpeaker(this)
@@ -119,6 +123,21 @@ class FloatingTranslatorService : Service() {
         }
         if (intent?.action == ACTION_TOGGLE_PAUSE) {
             toggleTranslationPause()
+            return START_STICKY
+        }
+        if (intent?.action == ACTION_REFRESH_PREFS) {
+            val prefs = getSharedPreferences("live_idioma_prefs", MODE_PRIVATE)
+            val savedColor = prefs.getString("bgColor", "#090B10") ?: "#090B10"
+            val savedOpacity = prefs.getInt("opacity", 82)
+            val savedRate = prefs.getFloat("speechRate", 0.85f)
+            val widthDp = prefs.getInt("windowWidthDp", 320)
+            val captionHeightDp = prefs.getInt("captionHeightDp", 155)
+            applyWindowAppearance(savedColor, savedOpacity)
+            applyWindowSize(widthDp, captionHeightDp)
+            ttsSpeaker.setRate(savedRate)
+            if (::overlayView.isInitialized && overlayView.isAttachedToWindow) {
+                windowManager.updateViewLayout(overlayView, layoutParams)
+            }
             return START_STICKY
         }
 
@@ -195,7 +214,10 @@ class FloatingTranslatorService : Service() {
         val savedColor = prefs.getString("bgColor", "#090B10") ?: "#090B10"
         val savedOpacity = prefs.getInt("opacity", 82)
         val savedRate = prefs.getFloat("speechRate", 0.85f)
+        val widthDp = prefs.getInt("windowWidthDp", 320)
+        val captionHeightDp = prefs.getInt("captionHeightDp", 155)
         applyWindowAppearance(savedColor, savedOpacity)
+        applyWindowSize(widthDp, captionHeightDp)
         ttsSpeaker.setRate(savedRate)
 
         bubbleView.setOnClickListener {
@@ -327,6 +349,17 @@ class FloatingTranslatorService : Service() {
         panelView.background = drawable
     }
 
+    private fun applyWindowSize(widthDp: Int, captionHeightDp: Int) {
+        val density = resources.displayMetrics.density
+        val panelLp = panelView.layoutParams
+        panelLp.width = (widthDp.coerceIn(240, 420) * density).toInt()
+        panelView.layoutParams = panelLp
+
+        val scrollLp = captionScroll.layoutParams
+        scrollLp.height = (captionHeightDp.coerceIn(100, 300) * density).toInt()
+        captionScroll.layoutParams = scrollLp
+    }
+
     private fun toggleCollapse(collapse: Boolean) {
         isCollapsedToBubble = collapse
         bubbleView.visibility = if (collapse) View.VISIBLE else View.GONE
@@ -430,6 +463,7 @@ class FloatingTranslatorService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isRunning = false
         captureJob?.cancel()
         serviceScope.cancel()
         mediaProjection?.unregisterCallback(projectionCallback)
@@ -462,6 +496,8 @@ class FloatingTranslatorService : Service() {
 
     <application
         android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:label="live idioma"
         android:supportsRtl="true"
         android:theme="@style/Theme.Material3.Dark.NoActionBar">
@@ -489,24 +525,93 @@ class FloatingTranslatorService : Service() {
     label: 'MainActivity.kt',
     language: 'kotlin',
     description:
-      'دریافت مجوز نمایش روی سایر اپ‌ها (Overlay Permission) و MediaProjection و اجرای Foreground Service',
+      'رابط ۳ تب کامل (پنجره شناور + تنظیمات، ضبط زنده و فایل صوتی، آرشیو قابل جستجو و روخوانی اسپانیایی)',
     content: `package com.floatinglingua.app
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.View
 import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
+
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var prefs: android.content.SharedPreferences
+    private lateinit var repository: TranscriptRepository
+    private lateinit var ttsSpeaker: TtsSpeaker
+    private lateinit var geminiClient: GeminiTranslatorClient
+    private lateinit var audioHelper: AudioCaptureHelper
+
+    // Navigation & tabs
+    private lateinit var tabOverlay: View
+    private lateinit var tabCapture: View
+    private lateinit var tabArchive: View
+    private lateinit var navOverlay: Button
+    private lateinit var navCapture: Button
+    private lateinit var navArchive: Button
+
+    // Overlay settings controls
+    private lateinit var tvOpacityValue: TextView
+    private lateinit var tvSpeechRateValue: TextView
+
+    // Live capture controls
+    private lateinit var tvCaptureStatus: TextView
+    private lateinit var btnMicRecord: Button
+    private lateinit var btnMicPause: Button
+    private lateinit var btnPickAudio: Button
+    private lateinit var tvCaptureLang: TextView
+    private lateinit var tvCaptureSpanish: TextView
+    private lateinit var tvCapturePersian: TextView
+    private lateinit var btnCaptureSpeak: Button
+    private lateinit var btnCaptureCopy: Button
+    private lateinit var btnCaptureSave: Button
+
+    // Archive controls
+    private lateinit var etArchiveSearch: EditText
+    private lateinit var tvArchiveCount: TextView
+    private lateinit var tvArchiveEmpty: TextView
+    private lateinit var archiveListContainer: LinearLayout
+
+    // Live capture state
+    @Volatile
+    private var isMicRecording = false
+    @Volatile
+    private var isMicPaused = false
+    private var micJob: Job? = null
+    private var pendingMicStartAfterPerm = false
+
+    private var capturedLang = "در انتظار ضبط یا فایل صوتی"
+    private var capturedSpanish = ""
+    private var capturedPersian = ""
 
     private val projectionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -523,25 +628,495 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-    private val permissionLauncher =
+    private val overlayPermLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-            requestScreenAudioProjection()
+            if (pendingMicStartAfterPerm) {
+                pendingMicStartAfterPerm = false
+                if (hasMicPermission()) {
+                    startMicRecording()
+                } else {
+                    Toast.makeText(this, "اجازه دسترسی به میکروفون داده نشد", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                requestScreenAudioProjection()
+            }
+        }
+
+    private val audioPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            if (uri != null) {
+                processPickedAudioUri(uri)
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        prefs = getSharedPreferences("live_idioma_prefs", MODE_PRIVATE)
+        repository = TranscriptRepository(this)
+        ttsSpeaker = TtsSpeaker(this)
+        geminiClient = GeminiTranslatorClient(BuildConfig.GEMINI_API_KEY)
+        audioHelper = AudioCaptureHelper(this)
+
+        bindViews()
+        setupTabs()
+        setupOverlayTab()
+        setupCaptureTab()
+        setupArchiveTab()
+        selectTab(0)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        renderArchiveList()
+    }
+
+    private fun bindViews() {
+        tabOverlay = findViewById(R.id.tab_overlay)
+        tabCapture = findViewById(R.id.tab_capture)
+        tabArchive = findViewById(R.id.tab_archive)
+        navOverlay = findViewById(R.id.nav_overlay)
+        navCapture = findViewById(R.id.nav_capture)
+        navArchive = findViewById(R.id.nav_archive)
+
+        tvOpacityValue = findViewById(R.id.tv_opacity_value)
+        tvSpeechRateValue = findViewById(R.id.tv_speech_rate_value)
+
+        tvCaptureStatus = findViewById(R.id.tv_capture_status)
+        btnMicRecord = findViewById(R.id.btn_mic_record)
+        btnMicPause = findViewById(R.id.btn_mic_pause)
+        btnPickAudio = findViewById(R.id.btn_pick_audio)
+        tvCaptureLang = findViewById(R.id.tv_capture_lang)
+        tvCaptureSpanish = findViewById(R.id.tv_capture_spanish)
+        tvCapturePersian = findViewById(R.id.tv_capture_persian)
+        btnCaptureSpeak = findViewById(R.id.btn_capture_speak)
+        btnCaptureCopy = findViewById(R.id.btn_capture_copy)
+        btnCaptureSave = findViewById(R.id.btn_capture_save)
+
+        etArchiveSearch = findViewById(R.id.et_archive_search)
+        tvArchiveCount = findViewById(R.id.tv_archive_count)
+        tvArchiveEmpty = findViewById(R.id.tv_archive_empty)
+        archiveListContainer = findViewById(R.id.archive_list_container)
+    }
+
+    private fun setupTabs() {
+        navOverlay.setOnClickListener { selectTab(0) }
+        navCapture.setOnClickListener { selectTab(1) }
+        navArchive.setOnClickListener {
+            selectTab(2)
+            renderArchiveList()
+        }
+    }
+
+    private fun selectTab(index: Int) {
+        tabOverlay.visibility = if (index == 0) View.VISIBLE else View.GONE
+        tabCapture.visibility = if (index == 1) View.VISIBLE else View.GONE
+        tabArchive.visibility = if (index == 2) View.VISIBLE else View.GONE
+
+        val activeBg = Color.parseColor("#38BDF8")
+        val inactiveBg = Color.parseColor("#1E293B")
+        val activeText = Color.parseColor("#090B10")
+        val inactiveText = Color.parseColor("#CBD5E1")
+
+        listOf(navOverlay, navCapture, navArchive).forEachIndexed { idx, btn ->
+            val selected = idx == index
+            btn.setBackgroundColor(if (selected) activeBg else inactiveBg)
+            btn.setTextColor(if (selected) activeText else inactiveText)
+        }
+    }
+
+    private fun setupOverlayTab() {
         findViewById<Button>(R.id.btn_launch_floating).setOnClickListener {
             ensureOverlayAndStart()
         }
+
+        val colorButtons = mapOf(
+            R.id.btn_color_dark to "#090B10",
+            R.id.btn_color_slate to "#0F172A",
+            R.id.btn_color_indigo to "#1E1B4B",
+            R.id.btn_color_emerald to "#14261C",
+            R.id.btn_color_plum to "#2A1525"
+        )
+        fun refreshColorHighlights(selectedHex: String) {
+            colorButtons.forEach { (viewId, hex) ->
+                val btn = findViewById<Button>(viewId)
+                val active = hex.equals(selectedHex, ignoreCase = true)
+                btn.background = GradientDrawable().apply {
+                    setColor(Color.parseColor(hex))
+                    cornerRadius = 10f * resources.displayMetrics.density
+                    setStroke(
+                        if (active) (2 * resources.displayMetrics.density).toInt() else (1 * resources.displayMetrics.density).toInt(),
+                        if (active) Color.parseColor("#38BDF8") else Color.parseColor("#33FFFFFF")
+                    )
+                }
+            }
+        }
+        refreshColorHighlights(prefs.getString("bgColor", "#090B10") ?: "#090B10")
+        colorButtons.forEach { (viewId, hex) ->
+            findViewById<Button>(viewId).setOnClickListener {
+                prefs.edit().putString("bgColor", hex).apply()
+                refreshColorHighlights(hex)
+                notifyServicePrefsChanged()
+                Toast.makeText(this, "رنگ پنجره شناور ذخیره شد", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        val sizePresets = listOf(
+            Triple(R.id.btn_size_small, 270, 120),
+            Triple(R.id.btn_size_medium, 320, 155),
+            Triple(R.id.btn_size_large, 365, 210)
+        )
+        fun refreshSizeHighlights(selectedWidthDp: Int) {
+            sizePresets.forEach { (viewId, wDp, _) ->
+                val btn = findViewById<Button>(viewId)
+                val active = wDp == selectedWidthDp
+                btn.setBackgroundColor(Color.parseColor(if (active) "#38BDF8" else "#1E293B"))
+                btn.setTextColor(Color.parseColor(if (active) "#090B10" else "#F8FAFC"))
+            }
+        }
+        refreshSizeHighlights(prefs.getInt("windowWidthDp", 320))
+        sizePresets.forEach { (viewId, wDp, hDp) ->
+            findViewById<Button>(viewId).setOnClickListener {
+                prefs.edit().putInt("windowWidthDp", wDp).putInt("captionHeightDp", hDp).apply()
+                refreshSizeHighlights(wDp)
+                notifyServicePrefsChanged()
+                Toast.makeText(this, "اندازه پنجره شناور تغییر کرد", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        val currentOpacity = prefs.getInt("opacity", 82).coerceIn(25, 98)
+        val seekOpacity = findViewById<SeekBar>(R.id.seek_opacity)
+        seekOpacity.max = 73
+        seekOpacity.progress = currentOpacity - 25
+        tvOpacityValue.text = "\${currentOpacity}%"
+        seekOpacity.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val opacity = (progress + 25).coerceIn(25, 98)
+                tvOpacityValue.text = "\${opacity}%"
+                if (fromUser) {
+                    prefs.edit().putInt("opacity", opacity).apply()
+                    notifyServicePrefsChanged()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        val currentRate = prefs.getFloat("speechRate", 0.85f).coerceIn(0.5f, 1.5f)
+        ttsSpeaker.setRate(currentRate)
+        val seekRate = findViewById<SeekBar>(R.id.seek_speech_rate)
+        seekRate.max = 10
+        seekRate.progress = ((currentRate - 0.5f) * 10f).toInt().coerceIn(0, 10)
+        tvSpeechRateValue.text = String.format("%.2fx", currentRate)
+        seekRate.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val rate = (0.5f + progress * 0.1f).coerceIn(0.5f, 1.5f)
+                tvSpeechRateValue.text = String.format("%.2fx", rate)
+                if (fromUser) {
+                    prefs.edit().putFloat("speechRate", rate).apply()
+                    ttsSpeaker.setRate(rate)
+                    notifyServicePrefsChanged()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+    }
+
+    private fun notifyServicePrefsChanged() {
+        if (!FloatingTranslatorService.isRunning) return
+        val intent = Intent(this, FloatingTranslatorService::class.java).apply {
+            action = FloatingTranslatorService.ACTION_REFRESH_PREFS
+        }
+        startService(intent)
+    }
+
+    private fun setupCaptureTab() {
+        btnMicPause.isEnabled = false
+
+        btnMicRecord.setOnClickListener {
+            if (isMicRecording) {
+                stopMicRecordingAndTranslate()
+            } else {
+                if (!hasMicPermission()) {
+                    pendingMicStartAfterPerm = true
+                    overlayPermLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                } else {
+                    startMicRecording()
+                }
+            }
+        }
+
+        btnMicPause.setOnClickListener {
+            if (!isMicRecording) return@setOnClickListener
+            isMicPaused = !isMicPaused
+            btnMicPause.text = if (isMicPaused) "ادامه ضبط" else "توقف موقت"
+            tvCaptureStatus.text = if (isMicPaused) "ضبط موقتاً متوقف شد" else "در حال ضبط زنده از میکروفون..."
+        }
+
+        btnPickAudio.setOnClickListener {
+            audioPickerLauncher.launch("audio/*")
+        }
+
+        btnCaptureSpeak.setOnClickListener {
+            if (capturedSpanish.isBlank()) {
+                Toast.makeText(this, "متن اسپانیایی برای روخوانی وجود ندارد", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            ttsSpeaker.speakSpanish(capturedSpanish)
+        }
+
+        btnCaptureCopy.setOnClickListener {
+            if (capturedSpanish.isBlank() && capturedPersian.isBlank()) return@setOnClickListener
+            copyBilingualToClipboard(capturedSpanish, capturedPersian)
+        }
+
+        btnCaptureSave.setOnClickListener {
+            if (capturedSpanish.isBlank() && capturedPersian.isBlank()) {
+                Toast.makeText(this, "ابتدا صوتی را ضبط یا ترجمه کنید", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            repository.saveTranscript(
+                title = "ضبط زنده \${System.currentTimeMillis() / 1000}",
+                spanish = capturedSpanish,
+                persian = capturedPersian,
+                detectedLanguage = capturedLang
+            )
+            Toast.makeText(this, "در آرشیو برنامه ذخیره شد", Toast.LENGTH_SHORT).show()
+            renderArchiveList()
+        }
+    }
+
+    private fun hasMicPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun startMicRecording() {
+        isMicRecording = true
+        isMicPaused = false
+        btnMicRecord.text = "توقف و ترجمه"
+        btnMicPause.isEnabled = true
+        btnMicPause.text = "توقف موقت"
+        btnPickAudio.isEnabled = false
+        tvCaptureStatus.text = "در حال ضبط زنده... 00:00"
+
+        micJob?.cancel()
+        micJob = uiScope.launch(Dispatchers.IO) {
+            val wavBytes = audioHelper.recordMicLoopWav(
+                shouldContinue = { isMicRecording },
+                isPaused = { isMicPaused },
+                onTickSec = { sec ->
+                    val mins = sec / 60
+                    val rem = sec % 60
+                    uiScope.launch(Dispatchers.Main) {
+                        if (isMicRecording && !isMicPaused) {
+                            tvCaptureStatus.text = String.format("در حال ضبط زنده... %02d:%02d", mins, rem)
+                        }
+                    }
+                }
+            )
+
+            withContext(Dispatchers.Main) {
+                btnMicRecord.text = "شروع ضبط زنده"
+                btnMicPause.isEnabled = false
+                btnMicPause.text = "توقف موقت"
+                btnPickAudio.isEnabled = true
+            }
+
+            if (wavBytes == null) {
+                withContext(Dispatchers.Main) {
+                    tvCaptureStatus.text = "صدایی ضبط نشد یا دسترسی میکروفون مسدود بود"
+                }
+                return@launch
+            }
+
+            translateAudioBytes(wavBytes, "audio/wav")
+        }
+    }
+
+    private fun stopMicRecordingAndTranslate() {
+        isMicRecording = false
+        isMicPaused = false
+        tvCaptureStatus.text = "در حال تبدیل گفتار به اسپانیایی و فارسی..."
+    }
+
+    private fun processPickedAudioUri(uri: Uri) {
+        tvCaptureStatus.text = "در حال خواندن و ترجمه فایل صوتی..."
+        uiScope.launch(Dispatchers.IO) {
+            val mimeType = contentResolver.getType(uri) ?: "audio/mpeg"
+            val bytes = try {
+                contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            } catch (_: Exception) {
+                null
+            }
+
+            if (bytes == null || bytes.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    tvCaptureStatus.text = "خطا در خواندن فایل صوتی انتخاب‌شده"
+                }
+                return@launch
+            }
+            translateAudioBytes(bytes, mimeType)
+        }
+    }
+
+    private suspend fun translateAudioBytes(bytes: ByteArray, mimeType: String) {
+        withContext(Dispatchers.Main) {
+            tvCaptureStatus.text = "در حال ترجمه با هوش مصنوعی..."
+        }
+        when (val outcome = geminiClient.transcribeAndTranslate(bytes, mimeType)) {
+            is TranslationOutcome.Success -> {
+                val cap = outcome.caption
+                withContext(Dispatchers.Main) {
+                    capturedLang = cap.detectedLanguage
+                    capturedSpanish = cap.spanish.ifBlank { "متن اسپانیایی دریافت نشد" }
+                    capturedPersian = cap.persian.ifBlank { "ترجمه فارسی دریافت نشد" }
+                    tvCaptureLang.text = "زبان شناسایی‌شده: \$capturedLang"
+                    tvCaptureSpanish.text = capturedSpanish
+                    tvCapturePersian.text = capturedPersian
+                    tvCaptureStatus.text = "ترجمه آماده است"
+                }
+            }
+            is TranslationOutcome.Error -> {
+                withContext(Dispatchers.Main) {
+                    tvCaptureStatus.text = outcome.message
+                }
+            }
+        }
+    }
+
+    private fun setupArchiveTab() {
+        etArchiveSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                renderArchiveList()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+    }
+
+    private fun renderArchiveList() {
+        if (!::archiveListContainer.isInitialized) return
+        val query = etArchiveSearch.text?.toString()?.trim()?.lowercase() ?: ""
+        val allItems = repository.getAllTranscripts()
+        val filtered = if (query.isEmpty()) {
+            allItems
+        } else {
+            allItems.filter {
+                it.title.lowercase().contains(query) ||
+                    it.spanish.lowercase().contains(query) ||
+                    it.persian.lowercase().contains(query) ||
+                    it.detectedLanguage.lowercase().contains(query)
+            }
+        }
+
+        tvArchiveCount.text = "\${filtered.size} مورد"
+        archiveListContainer.removeAllViews()
+        tvArchiveEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+
+        val density = resources.displayMetrics.density
+        val padPx = (14 * density).toInt()
+        val gapPx = (10 * density).toInt()
+
+        for (item in filtered) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(padPx, padPx, padPx, padPx)
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#131924"))
+                    cornerRadius = 16 * density
+                    setStroke((1 * density).toInt(), Color.parseColor("#26FFFFFF"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = gapPx
+                }
+            }
+
+            val headerTv = TextView(this).apply {
+                text = "\${item.title} • \${item.detectedLanguage}"
+                setTextColor(Color.parseColor("#38BDF8"))
+                textSize = 12f
+            }
+            val esTv = TextView(this).apply {
+                text = item.spanish
+                setTextColor(Color.parseColor("#F8FAFC"))
+                textSize = 14f
+                textDirection = View.TEXT_DIRECTION_LTR
+                setTextIsSelectable(true)
+                setPadding(0, (6 * density).toInt(), 0, (6 * density).toInt())
+            }
+            val faTv = TextView(this).apply {
+                text = item.persian
+                setTextColor(Color.parseColor("#BAE6FD"))
+                textSize = 14f
+                textDirection = View.TEXT_DIRECTION_RTL
+                setTextIsSelectable(true)
+                setPadding(0, 0, 0, (8 * density).toInt())
+            }
+
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val speakBtn = Button(this).apply {
+                text = "خواندن ES"
+                textSize = 11f
+                setBackgroundColor(Color.parseColor("#0EA5E9"))
+                setTextColor(Color.parseColor("#090B10"))
+                setOnClickListener { ttsSpeaker.speakSpanish(item.spanish) }
+            }
+            val copyBtn = Button(this).apply {
+                text = "کپی"
+                textSize = 11f
+                setBackgroundColor(Color.parseColor("#1E293B"))
+                setTextColor(Color.parseColor("#F8FAFC"))
+                setOnClickListener { copyBilingualToClipboard(item.spanish, item.persian) }
+            }
+            val delBtn = Button(this).apply {
+                text = "حذف"
+                textSize = 11f
+                setBackgroundColor(Color.parseColor("#3F1D2B"))
+                setTextColor(Color.parseColor("#FDA4AF"))
+                setOnClickListener {
+                    repository.deleteTranscript(item.id)
+                    renderArchiveList()
+                    Toast.makeText(this@MainActivity, "از آرشیو حذف شد", Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            val btnParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = (6 * density).toInt()
+            }
+            btnRow.addView(speakBtn, btnParams)
+            btnRow.addView(copyBtn, btnParams)
+            btnRow.addView(delBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+            card.addView(headerTv)
+            card.addView(esTv)
+            card.addView(faTv)
+            card.addView(btnRow)
+            archiveListContainer.addView(card)
+        }
+    }
+
+    private fun copyBilingualToClipboard(spanish: String, persian: String) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val combined = "ES:\\n\$spanish\\n\\nFA:\\n\$persian"
+        clipboard.setPrimaryClip(ClipData.newPlainText("live idioma", combined))
+        Toast.makeText(this, "متن اسپانیایی و فارسی کپی شد", Toast.LENGTH_SHORT).show()
     }
 
     private fun ensureOverlayAndStart() {
         if (!Settings.canDrawOverlays(this)) {
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:$packageName")
+                Uri.parse("package:\$packageName")
             )
             startActivity(intent)
             Toast.makeText(
@@ -556,12 +1131,21 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        permissionLauncher.launch(perms.toTypedArray())
+        pendingMicStartAfterPerm = false
+        overlayPermLauncher.launch(perms.toTypedArray())
     }
 
     private fun requestScreenAudioProjection() {
         val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         projectionLauncher.launch(manager.createScreenCaptureIntent())
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        isMicRecording = false
+        micJob?.cancel()
+        uiScope.cancel()
+        ttsSpeaker.shutdown()
     }
 }
 `,
@@ -571,7 +1155,7 @@ class MainActivity : AppCompatActivity() {
     label: 'AudioCaptureHelper.kt',
     language: 'kotlin',
     description:
-      'ضبط صدای داخلی اپلیکیشن‌هایی مثل Instagram و YouTube با AudioPlaybackCaptureConfiguration (اندروید ۱۰ به بالا)',
+      'ضبط صدای داخلی اپلیکیشن‌ها (MediaProjection) و ضبط زنده میکروفون با خروجی WAV',
     content: `package com.floatinglingua.app
 
 import android.annotation.SuppressLint
@@ -580,6 +1164,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.os.Build
 import java.io.ByteArrayOutputStream
@@ -588,15 +1173,16 @@ import java.nio.ByteOrder
 
 class AudioCaptureHelper(
     private val context: Context,
-    private val mediaProjection: MediaProjection
+    private val mediaProjection: MediaProjection? = null
 ) {
     private val sampleRate = 16000
 
     @SuppressLint("MissingPermission")
     fun recordChunkWav(durationMs: Long = 4500L): ByteArray? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val projection = mediaProjection ?: return null
 
-        val config = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+        val config = AudioPlaybackCaptureConfiguration.Builder(projection)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
             .build()
@@ -629,6 +1215,63 @@ class AudioCaptureHelper(
             while (System.currentTimeMillis() < deadline) {
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (read > 0) pcmStream.write(buffer, 0, read)
+            }
+            if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                recorder.stop()
+            }
+            val pcmBytes = pcmStream.toByteArray()
+            if (pcmBytes.isEmpty()) null else wrapPcmAsWav(pcmBytes, sampleRate, 1, 16)
+        } catch (_: Exception) {
+            null
+        } finally {
+            recorder.release()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun recordMicLoopWav(
+        shouldContinue: () -> Boolean,
+        isPaused: () -> Boolean,
+        onTickSec: (Int) -> Unit
+    ): ByteArray? {
+        val rawMinBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        val minBuf = if (rawMinBuf > 0) rawMinBuf else 4096
+
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.MIC,
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            minBuf * 2
+        )
+
+        val pcmStream = ByteArrayOutputStream()
+        val buffer = ByteArray(minBuf)
+        var lastSec = -1
+        var activeMs = 0L
+        var lastTick = System.currentTimeMillis()
+
+        return try {
+            recorder.startRecording()
+            while (shouldContinue()) {
+                val now = System.currentTimeMillis()
+                val delta = now - lastTick
+                lastTick = now
+
+                val read = recorder.read(buffer, 0, buffer.size)
+                if (!isPaused() && read > 0) {
+                    pcmStream.write(buffer, 0, read)
+                    activeMs += delta
+                    val sec = (activeMs / 1000L).toInt()
+                    if (sec != lastSec) {
+                        lastSec = sec
+                        onTickSec(sec)
+                    }
+                }
             }
             if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 recorder.stop()
@@ -699,14 +1342,25 @@ class GeminiTranslatorClient(private val apiKey: String) {
 
     private val modelOrder = listOf("gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-2.5-flash")
 
-    fun transcribeAndTranslate(wavBytes: ByteArray): TranslationOutcome {
+    fun transcribeAndTranslate(audioBytes: ByteArray, mimeType: String = "audio/wav"): TranslationOutcome {
         if (apiKey.isBlank() || apiKey == "YOUR_GEMINI_API_KEY") {
             return TranslationOutcome.Error("کلید GEMINI_API_KEY در GitHub Secrets ثبت نشده")
         }
+        if (audioBytes.size > 14 * 1024 * 1024) {
+            return TranslationOutcome.Error("حجم فایل صوتی باید کمتر از ۱۴ مگابایت باشد")
+        }
 
-        val base64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+        val normalizedMime = mimeType.substringBefore(';').trim().lowercase().let {
+            when (it) {
+                "audio/mpeg", "audio/x-mpeg" -> "audio/mp3"
+                "audio/x-m4a", "audio/m4a" -> "audio/mp4"
+                else -> it.ifBlank { "audio/wav" }
+            }
+        }
+
+        val base64Audio = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
         val prompt = """
-            Listen to this short video audio clip in ANY spoken language.
+            Listen to this short video or voice audio clip in ANY spoken language.
             Return JSON with keys: detectedLanguage (in Persian), spanish (natural Spanish text), persian (fluent Persian translation).
         """.trimIndent()
 
@@ -715,7 +1369,7 @@ class GeminiTranslatorClient(private val apiKey: String) {
                 put("parts", JSONArray().apply {
                     put(JSONObject().apply {
                         put("inlineData", JSONObject().apply {
-                            put("mimeType", "audio/wav")
+                            put("mimeType", normalizedMime)
                             put("data", base64Audio)
                         })
                     })
@@ -843,15 +1497,71 @@ class TtsSpeaker(context: Context) : TextToSpeech.OnInitListener {
     path: 'app/src/main/java/com/floatinglingua/app/TranscriptRepository.kt',
     label: 'TranscriptRepository.kt',
     language: 'kotlin',
-    description: 'ذخیره‌سازی ماندگار متن‌های اسپانیایی و فارسی در حافظه داخلی گوشی',
+    description: 'ذخیره‌سازی، جستجو و حذف متن‌های اسپانیایی و فارسی در حافظه داخلی گوشی',
     content: `package com.floatinglingua.app
 
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
+data class SavedTranscriptItem(
+    val id: String,
+    val title: String,
+    val spanish: String,
+    val persian: String,
+    val detectedLanguage: String,
+    val createdAt: Long
+)
+
 class TranscriptRepository(context: Context) {
     private val prefs = context.getSharedPreferences("floating_lingua_archive", Context.MODE_PRIVATE)
+
+    init {
+        if (!prefs.getBoolean("seeded_v1", false)) {
+            val seed = JSONArray().apply {
+                put(JSONObject().apply {
+                    put("id", "seed-1")
+                    put("title", "گفتگوی روزمره کافه")
+                    put("spanish", "Buenas tardes, ¿me pones un café con leche, por favor?")
+                    put("persian", "عصر بخیر، لطفاً یک قهوه با شیر برای من می‌آورید؟")
+                    put("detectedLanguage", "اسپانیایی")
+                    put("createdAt", System.currentTimeMillis())
+                })
+                put(JSONObject().apply {
+                    put("id", "seed-2")
+                    put("title", "پادکست فناوری و سفر")
+                    put("spanish", "Viajar con subtítulos en vivo te ayuda a aprender idiomas más rápido.")
+                    put("persian", "سفر کردن همراه با زیرنویس زنده به شما کمک می‌کند زبان‌ها را سریع‌تر یاد بگیرید.")
+                    put("detectedLanguage", "انگلیسی")
+                    put("createdAt", System.currentTimeMillis() - 60000L)
+                })
+            }
+            prefs.edit()
+                .putString("items", seed.toString())
+                .putBoolean("seeded_v1", true)
+                .apply()
+        }
+    }
+
+    fun getAllTranscripts(): List<SavedTranscriptItem> {
+        val raw = prefs.getString("items", "[]") ?: "[]"
+        val arr = JSONArray(raw)
+        val list = mutableListOf<SavedTranscriptItem>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            list.add(
+                SavedTranscriptItem(
+                    id = obj.optString("id", i.toString()),
+                    title = obj.optString("title", "زیرنویس ذخیره‌شده"),
+                    spanish = obj.optString("spanish", ""),
+                    persian = obj.optString("persian", ""),
+                    detectedLanguage = obj.optString("detectedLanguage", "خودکار"),
+                    createdAt = obj.optLong("createdAt", 0L)
+                )
+            )
+        }
+        return list
+    }
 
     fun saveTranscript(
         title: String,
@@ -866,10 +1576,23 @@ class TranscriptRepository(context: Context) {
             put("spanish", spanish)
             put("persian", persian)
             put("detectedLanguage", detectedLanguage)
+            put("createdAt", System.currentTimeMillis())
         }
         val updated = JSONArray().put(entry)
         for (i in 0 until current.length()) {
             updated.put(current.getJSONObject(i))
+        }
+        prefs.edit().putString("items", updated.toString()).apply()
+    }
+
+    fun deleteTranscript(id: String) {
+        val current = JSONArray(prefs.getString("items", "[]") ?: "[]")
+        val updated = JSONArray()
+        for (i in 0 until current.length()) {
+            val obj = current.optJSONObject(i) ?: continue
+            if (obj.optString("id") != id) {
+                updated.put(obj)
+            }
         }
         prefs.edit().putString("items", updated.toString()).apply()
     }
@@ -898,11 +1621,11 @@ class TranscriptRepository(context: Context) {
         android:focusable="true">
 
         <ImageView
-            android:layout_width="26dp"
-            android:layout_height="26dp"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
             android:layout_gravity="center"
-            android:src="@android:drawable/ic_btn_speak_now"
-            android:tint="#38BDF8" />
+            android:scaleType="centerCrop"
+            android:src="@drawable/app_logo" />
     </FrameLayout>
 
     <!-- پنجره شناور شیشه‌ای تیره روی ویدیو -->
@@ -1052,42 +1775,528 @@ class TranscriptRepository(context: Context) {
     path: 'app/src/main/res/layout/activity_main.xml',
     label: 'activity_main.xml',
     language: 'xml',
-    description: 'صفحه اصلی اپ اندروید برای فعال‌سازی پنجره شناور روی سایر اپ‌ها',
+    description: 'چیدمان کامل ۳ تب اپ اندروید: پنجره شناور + تنظیمات، ضبط زنده و فایل صوتی، آرشیو ذخیره‌شده‌ها',
     content: `<?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#090B10"
-    android:gravity="center"
-    android:orientation="vertical"
-    android:padding="24dp">
+    android:orientation="vertical">
 
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="live idioma"
-        android:textColor="#F8FAFC"
-        android:textSize="26sp"
-        android:textStyle="bold" />
-
-    <TextView
+    <!-- هدر برنامه -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
-        android:gravity="center"
-        android:text="مترجم شناور ویدیو به اسپانیایی و فارسی روی اینستاگرام، یوتیوب و تمام اپلیکیشن‌ها"
-        android:textColor="#94A3B8"
-        android:textSize="14sp" />
+        android:background="#0F141E"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="14dp">
 
-    <Button
-        android:id="@+id/btn_launch_floating"
+        <ImageView
+            android:layout_width="42dp"
+            android:layout_height="42dp"
+            android:layout_marginEnd="12dp"
+            android:contentDescription="آیکون live idioma"
+            android:scaleType="centerCrop"
+            android:src="@drawable/app_logo" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="live idioma"
+                android:textColor="#F8FAFC"
+                android:textSize="20sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="مترجم همزمان ویدیو و ضبط زنده به اسپانیایی و فارسی"
+                android:textColor="#94A3B8"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- محتوای تب‌ها -->
+    <ScrollView
         android:layout_width="match_parent"
-        android:layout_height="52dp"
-        android:layout_marginTop="28dp"
-        android:backgroundTint="#38BDF8"
-        android:text="شروع پنجره شناور مترجم"
-        android:textColor="#090B10"
-        android:textStyle="bold" />
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <!-- تب ۱: پنجره شناور و تنظیمات -->
+            <LinearLayout
+                android:id="@+id/tab_overlay"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <Button
+                    android:id="@+id/btn_launch_floating"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:backgroundTint="#38BDF8"
+                    android:text="شروع پنجره شناور روی سایر اپ‌ها"
+                    android:textColor="#090B10"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="پس از زدن دکمه، مجوز نمایش روی سایر برنامه‌ها و ضبط صدای سیستم را تأیید کنید تا روی اینستاگرام و یوتیوب ظاهر شود."
+                    android:textColor="#94A3B8"
+                    android:textSize="12sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="18dp"
+                    android:background="@drawable/glass_overlay_bg"
+                    android:orientation="vertical"
+                    android:padding="14dp">
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="تنظیمات پنجره شناور و روخوانی اسپانیایی"
+                        android:textColor="#F8FAFC"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:text="رنگ پس‌زمینه پنجره"
+                        android:textColor="#CBD5E1"
+                        android:textSize="12sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/btn_color_dark"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="4dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#090B10"
+                            android:text="تیره"
+                            android:textColor="#F8FAFC"
+                            android:textSize="11sp" />
+
+                        <Button
+                            android:id="@+id/btn_color_slate"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="4dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#0F172A"
+                            android:text="سرمه‌ای"
+                            android:textColor="#F8FAFC"
+                            android:textSize="11sp" />
+
+                        <Button
+                            android:id="@+id/btn_color_indigo"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="4dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#1E1B4B"
+                            android:text="نیلی"
+                            android:textColor="#F8FAFC"
+                            android:textSize="11sp" />
+
+                        <Button
+                            android:id="@+id/btn_color_emerald"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="4dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#14261C"
+                            android:text="سبز"
+                            android:textColor="#F8FAFC"
+                            android:textSize="11sp" />
+
+                        <Button
+                            android:id="@+id/btn_color_plum"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#2A1525"
+                            android:text="زرشکی"
+                            android:textColor="#F8FAFC"
+                            android:textSize="11sp" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="شفافیت پنجره"
+                            android:textColor="#CBD5E1"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/tv_opacity_value"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="82%"
+                            android:textColor="#38BDF8"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <SeekBar
+                        android:id="@+id/seek_opacity"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="سرعت روخوانی اسپانیایی (es-ES)"
+                            android:textColor="#CBD5E1"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/tv_speech_rate_value"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="0.85x"
+                            android:textColor="#38BDF8"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <SeekBar
+                        android:id="@+id/seek_speech_rate"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:text="اندازه پنجره شناور"
+                        android:textColor="#CBD5E1"
+                        android:textSize="12sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/btn_size_small"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#1E293B"
+                            android:text="کوچک"
+                            android:textColor="#F8FAFC"
+                            android:textSize="11sp" />
+
+                        <Button
+                            android:id="@+id/btn_size_medium"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#38BDF8"
+                            android:text="متوسط"
+                            android:textColor="#090B10"
+                            android:textSize="11sp" />
+
+                        <Button
+                            android:id="@+id/btn_size_large"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#1E293B"
+                            android:text="بزرگ"
+                            android:textColor="#F8FAFC"
+                            android:textSize="11sp" />
+                    </LinearLayout>
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- تب ۲: ضبط زنده و فایل صوتی -->
+            <LinearLayout
+                android:id="@+id/tab_capture"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/tv_capture_status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/glass_overlay_bg"
+                    android:padding="12dp"
+                    android:text="آماده ضبط زنده از میکروفون یا انتخاب فایل صوتی"
+                    android:textColor="#38BDF8"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btn_mic_record"
+                        android:layout_width="0dp"
+                        android:layout_height="48dp"
+                        android:layout_marginEnd="8dp"
+                        android:layout_weight="1"
+                        android:backgroundTint="#38BDF8"
+                        android:text="شروع ضبط زنده"
+                        android:textColor="#090B10"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btn_mic_pause"
+                        android:layout_width="wrap_content"
+                        android:layout_height="48dp"
+                        android:backgroundTint="#1E293B"
+                        android:text="توقف موقت"
+                        android:textColor="#FBBF24" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/btn_pick_audio"
+                    android:layout_width="match_parent"
+                    android:layout_height="46dp"
+                    android:layout_marginTop="8dp"
+                    android:backgroundTint="#1E293B"
+                    android:text="انتخاب فایل صوتی از حافظه گوشی"
+                    android:textColor="#F8FAFC" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:background="@drawable/glass_overlay_bg"
+                    android:orientation="vertical"
+                    android:padding="14dp">
+
+                    <TextView
+                        android:id="@+id/tv_capture_lang"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="زبان شناسایی‌شده: در انتظار"
+                        android:textColor="#38BDF8"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tv_capture_spanish"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:text="Aquí aparecerá la transcripción en español..."
+                        android:textColor="#F8FAFC"
+                        android:textDirection="ltr"
+                        android:textIsSelectable="true"
+                        android:textSize="15sp" />
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginVertical="10dp"
+                        android:background="#26FFFFFF" />
+
+                    <TextView
+                        android:id="@+id/tv_capture_persian"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="ترجمه فارسی این بخش اینجا نمایش داده می‌شود..."
+                        android:textColor="#BAE6FD"
+                        android:textDirection="rtl"
+                        android:textIsSelectable="true"
+                        android:textSize="15sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/btn_capture_speak"
+                            android:layout_width="0dp"
+                            android:layout_height="42dp"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#0EA5E9"
+                            android:text="خواندن ES"
+                            android:textColor="#090B10"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <Button
+                            android:id="@+id/btn_capture_copy"
+                            android:layout_width="0dp"
+                            android:layout_height="42dp"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#1E293B"
+                            android:text="کپی"
+                            android:textColor="#F8FAFC"
+                            android:textSize="12sp" />
+
+                        <Button
+                            android:id="@+id/btn_capture_save"
+                            android:layout_width="0dp"
+                            android:layout_height="42dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#059669"
+                            android:text="ذخیره"
+                            android:textColor="#FFFFFF"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- تب ۳: آرشیو ذخیره‌شده‌ها -->
+            <LinearLayout
+                android:id="@+id/tab_archive"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <EditText
+                        android:id="@+id/et_archive_search"
+                        android:layout_width="0dp"
+                        android:layout_height="44dp"
+                        android:layout_marginEnd="8dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/glass_overlay_bg"
+                        android:hint="جستجو در اسپانیایی یا فارسی..."
+                        android:paddingHorizontal="12dp"
+                        android:textColor="#F8FAFC"
+                        android:textColorHint="#64748B"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/tv_archive_count"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="0 مورد"
+                        android:textColor="#38BDF8"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/tv_archive_empty"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="24dp"
+                    android:gravity="center"
+                    android:text="هنوز موردی در آرشیو ذخیره نشده است."
+                    android:textColor="#64748B"
+                    android:textSize="13sp"
+                    android:visibility="gone" />
+
+                <LinearLayout
+                    android:id="@+id/archive_list_container"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="vertical" />
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- نوار ناوبری پایین ۳ تبه -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="56dp"
+        android:background="#0F141E"
+        android:orientation="horizontal"
+        android:padding="6dp">
+
+        <Button
+            android:id="@+id/nav_overlay"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="1"
+            android:backgroundTint="#38BDF8"
+            android:text="پنجره شناور"
+            android:textColor="#090B10"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/nav_capture"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginEnd="4dp"
+            android:layout_weight="1"
+            android:backgroundTint="#1E293B"
+            android:text="ضبط زنده"
+            android:textColor="#CBD5E1"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/nav_archive"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:backgroundTint="#1E293B"
+            android:text="آرشیو"
+            android:textColor="#CBD5E1"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+    </LinearLayout>
 </LinearLayout>
 `,
   },

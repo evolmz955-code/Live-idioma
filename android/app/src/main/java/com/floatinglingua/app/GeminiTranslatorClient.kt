@@ -28,14 +28,25 @@ class GeminiTranslatorClient(private val apiKey: String) {
 
     private val modelOrder = listOf("gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-2.5-flash")
 
-    fun transcribeAndTranslate(wavBytes: ByteArray): TranslationOutcome {
+    fun transcribeAndTranslate(audioBytes: ByteArray, mimeType: String = "audio/wav"): TranslationOutcome {
         if (apiKey.isBlank() || apiKey == "YOUR_GEMINI_API_KEY") {
             return TranslationOutcome.Error("کلید GEMINI_API_KEY در GitHub Secrets ثبت نشده")
         }
+        if (audioBytes.size > 14 * 1024 * 1024) {
+            return TranslationOutcome.Error("حجم فایل صوتی باید کمتر از ۱۴ مگابایت باشد")
+        }
 
-        val base64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
+        val normalizedMime = mimeType.substringBefore(';').trim().lowercase().let {
+            when (it) {
+                "audio/mpeg", "audio/x-mpeg" -> "audio/mp3"
+                "audio/x-m4a", "audio/m4a" -> "audio/mp4"
+                else -> it.ifBlank { "audio/wav" }
+            }
+        }
+
+        val base64Audio = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
         val prompt = """
-            Listen to this short video audio clip in ANY spoken language.
+            Listen to this short video or voice audio clip in ANY spoken language.
             Return JSON with keys: detectedLanguage (in Persian), spanish (natural Spanish text), persian (fluent Persian translation).
         """.trimIndent()
 
@@ -44,7 +55,7 @@ class GeminiTranslatorClient(private val apiKey: String) {
                 put("parts", JSONArray().apply {
                     put(JSONObject().apply {
                         put("inlineData", JSONObject().apply {
-                            put("mimeType", "audio/wav")
+                            put("mimeType", normalizedMime)
                             put("data", base64Audio)
                         })
                     })
