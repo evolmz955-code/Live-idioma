@@ -846,9 +846,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnSaveBackendUrl.setOnClickListener {
-            val cleanUrl = etBackendUrl.text.toString().trim().trimEnd('/')
+            val cleanUrl = etBackendUrl.text.toString().trim().trim('"', '\\'').trimEnd('/')
             if (cleanUrl.isNotEmpty() && !cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
                 Toast.makeText(this, "آدرس سرور باید با https:// شروع شود", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (cleanUrl.contains("ais-dev-")) {
+                tvBackendStatus.text = "لینک ais-dev مخصوص پیش‌نمایش است و در گوشی کار نمی‌کند؛ لینک Deploy شده را وارد کنید"
+                Toast.makeText(this, "لینک پیش‌نمایش روی گوشی کار نمی‌کند؛ ابتدا Deploy کنید", Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
             prefs.edit().putString("backendUrl", cleanUrl).apply()
@@ -862,9 +867,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnTestBackendUrl.setOnClickListener {
-            val cleanUrl = etBackendUrl.text.toString().trim().trimEnd('/')
+            val cleanUrl = etBackendUrl.text.toString().trim().trim('"', '\\'').trimEnd('/')
             if (cleanUrl.isBlank()) {
                 tvBackendStatus.text = "ابتدا آدرس سرور (https://...) را وارد کنید"
+                return@setOnClickListener
+            }
+            if (cleanUrl.contains("ais-dev-")) {
+                tvBackendStatus.text = "لینک ais-dev نیاز به لاگین مرورگر دارد؛ ابتدا در AI Studio گزینه Deploy را بزنید"
                 return@setOnClickListener
             }
             tvBackendStatus.text = "در حال بررسی اتصال به سرور..."
@@ -1409,6 +1418,9 @@ class GeminiTranslatorClient(
         if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://")) {
             return false to "آدرس سرور باید با https:// شروع شود"
         }
+        if (baseUrl.contains("ais-dev-")) {
+            return false to "لینک ais-dev فقط در مرورگر کار می‌کند؛ باید برنامه را Deploy کنید"
+        }
         val request = Request.Builder()
             .url("\$baseUrl/api/health")
             .get()
@@ -1418,7 +1430,7 @@ class GeminiTranslatorClient(
                 val raw = response.body?.string() ?: ""
                 val contentType = response.header("Content-Type") ?: ""
                 if (contentType.contains("text/html", ignoreCase = true) || raw.trimStart().startsWith("<")) {
-                    return@use false to "این لینک عمومی نیست یا نیاز به Deploy دارد (کد \${response.code})"
+                    return@use false to "این لینک عمومی نیست یا هنوز Deploy نشده است (کد \${response.code})"
                 }
                 if (!response.isSuccessful) {
                     return@use false to "پاسخ نامعتبر از سرور (\${response.code})"
@@ -1428,7 +1440,7 @@ class GeminiTranslatorClient(
                 val hasKey = json.optBoolean("hasKey", false)
                 when {
                     ok && hasKey -> true to "متصل شد! سرور فعال و آماده ترجمه بدون کلید است"
-                    ok && !hasKey -> false to "سرور روشن است اما کلید GEMINI_API_KEY در سرور تنظیم نشده"
+                    ok && !hasKey -> false to "سرور روشن است اما کلید GEMINI_API_KEY در Settings > Secrets تنظیم نشده"
                     else -> false to "سرور آماده نیست"
                 }
             }
@@ -1446,13 +1458,19 @@ class GeminiTranslatorClient(
             when (it) {
                 "audio/mpeg", "audio/x-mpeg" -> "audio/mp3"
                 "audio/x-m4a", "audio/m4a" -> "audio/mp4"
+                "audio/x-wav", "audio/vnd.wave" -> "audio/wav"
                 else -> it.ifBlank { "audio/wav" }
             }
         }
         val base64Audio = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
 
         val cleanBackendUrl = backendUrlProvider().trim().trim('"', '\\'').trimEnd('/')
-        val cleanKey = apiKey.trim().trim('"', '\\'')
+        val cleanKey = apiKey
+            .substringAfter("GEMINI_API_KEY=", apiKey)
+            .replace("\\\"", "")
+            .replace("'", "")
+            .replace("\\u0060", "")
+            .replace(Regex("\\\\s+"), "")
         val hasValidKey = cleanKey.isNotBlank() && cleanKey != "YOUR_GEMINI_API_KEY"
 
         var backendError: String? = null
@@ -1466,7 +1484,7 @@ class GeminiTranslatorClient(
         if (!hasValidKey) {
             return TranslationOutcome.Error(
                 backendError
-                    ?: "برای ترجمه، لینک سرور Deploy شده را در اپ وارد کنید یا GEMINI_API_KEY معتبر در GitHub Secrets ثبت کنید"
+                    ?: "لینک سرور Deploy شده را در تب اول وارد کنید یا یک GEMINI_API_KEY معتبر در GitHub Secrets ثبت کنید"
             )
         }
 
@@ -1514,6 +1532,12 @@ class GeminiTranslatorClient(
                         val errMsg = errObj?.optString("message", "") ?: ""
                         val lower = "\$errStatus \$errMsg".lowercase()
 
+                        if (lower.contains("location is not supported")) {
+                            return TranslationOutcome.Error(
+                                backendError ?: "دسترسی مستقیم به Gemini از این IP مجاز نیست؛ VPN یا سرور Deploy شده را فعال کنید"
+                            )
+                        }
+
                         val isKeyProblem = lower.contains("api key") ||
                             lower.contains("api_key_invalid") ||
                             lower.contains("permission_denied") ||
@@ -1522,6 +1546,9 @@ class GeminiTranslatorClient(
                             (response.code == 403 && !lower.contains("model"))
 
                         if (isKeyProblem) {
+                            if (backendError != null) {
+                                return TranslationOutcome.Error(backendError)
+                            }
                             val hint = errMsg.take(80).ifBlank { "کلید منقضی یا محدود شده" }
                             return TranslationOutcome.Error("کلید Gemini نامعتبر یا محدود شده است (\${response.code}): \$hint")
                         }
@@ -2607,18 +2634,23 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
-        val apiKey = System.getenv("GEMINI_API_KEY")
-            ?.trim()
-            ?.replace("\\"", "")
-            ?.replace("'", "")
-            ?.takeIf { it.isNotBlank() }
+        val rawKey = System.getenv("GEMINI_API_KEY") ?: ""
+        val apiKey = rawKey
+            .substringAfter("GEMINI_API_KEY=", rawKey)
+            .replace("\\\"", "")
+            .replace("'", "")
+            .replace("\\u0060", "")
+            .replace(Regex("\\\\s+"), "")
+            .takeIf { it.isNotBlank() }
             ?: "YOUR_GEMINI_API_KEY"
-        val backendUrl = System.getenv("BACKEND_URL")
-            ?.trim()
-            ?.replace("\\"", "")
-            ?.replace("'", "")
-            ?.trimEnd('/')
-            ?: ""
+        val rawBackendUrl = System.getenv("BACKEND_URL") ?: ""
+        val backendUrl = rawBackendUrl
+            .substringAfter("BACKEND_URL=", rawBackendUrl)
+            .replace("\\\"", "")
+            .replace("'", "")
+            .replace("\\u0060", "")
+            .replace(Regex("\\\\s+"), "")
+            .trimEnd('/')
         buildConfigField("String", "GEMINI_API_KEY", "\\"\$apiKey\\"")
         buildConfigField("String", "BACKEND_URL", "\\"\$backendUrl\\"")
     }

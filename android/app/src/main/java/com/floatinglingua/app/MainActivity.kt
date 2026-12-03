@@ -315,9 +315,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnSaveBackendUrl.setOnClickListener {
-            val cleanUrl = etBackendUrl.text.toString().trim().trimEnd('/')
+            val cleanUrl = etBackendUrl.text.toString().trim().trim('"', '\'').trimEnd('/')
             if (cleanUrl.isNotEmpty() && !cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
                 Toast.makeText(this, "آدرس سرور باید با https:// شروع شود", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (cleanUrl.contains("ais-dev-")) {
+                tvBackendStatus.text = "لینک ais-dev مخصوص پیش‌نمایش است و در گوشی کار نمی‌کند؛ لینک Deploy شده را وارد کنید"
+                Toast.makeText(this, "لینک پیش‌نمایش روی گوشی کار نمی‌کند؛ ابتدا Deploy کنید", Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
             prefs.edit().putString("backendUrl", cleanUrl).apply()
@@ -331,9 +336,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnTestBackendUrl.setOnClickListener {
-            val cleanUrl = etBackendUrl.text.toString().trim().trimEnd('/')
+            val cleanUrl = etBackendUrl.text.toString().trim().trim('"', '\'').trimEnd('/')
             if (cleanUrl.isBlank()) {
                 tvBackendStatus.text = "ابتدا آدرس سرور (https://...) را وارد کنید"
+                return@setOnClickListener
+            }
+            if (cleanUrl.contains("ais-dev-")) {
+                tvBackendStatus.text = "لینک ais-dev نیاز به لاگین مرورگر دارد؛ ابتدا در AI Studio گزینه Deploy را بزنید"
                 return@setOnClickListener
             }
             tvBackendStatus.text = "در حال بررسی اتصال به سرور..."

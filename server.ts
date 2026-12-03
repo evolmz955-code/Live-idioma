@@ -179,7 +179,21 @@ async function startServer() {
         });
         return;
       }
-      res.status(500).json({ error: 'خطا در ترجمه صوتی. لطفاً کیفیت صدا را بررسی کرده و دوباره امتحان کنید.' });
+      if (message.includes('API_KEY_INVALID') || message.includes('API key') || message.includes('not configured')) {
+        res.status(401).json({
+          error: 'کلید GEMINI_API_KEY در تنظیمات سرور (Settings > Secrets) معتبر نیست یا تنظیم نشده است.',
+        });
+        return;
+      }
+      if (message.includes('403') || message.includes('PERMISSION_DENIED') || message.includes('ACCESS_TOKEN_SCOPE_INSUFFICIENT')) {
+        res.status(403).json({
+          error: 'دسترسی کلید سرور به سرویس Gemini مجاز نیست. لطفاً کلید را در Settings > Secrets بررسی کنید.',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: 'خطا در ترجمه صوتی. لطفاً کیفیت صدا را بررسی کرده و دوباره امتحان کنید.',
+      });
     }
   });
 

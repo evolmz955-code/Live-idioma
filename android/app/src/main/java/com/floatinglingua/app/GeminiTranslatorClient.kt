@@ -37,6 +37,9 @@ class GeminiTranslatorClient(
         if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://")) {
             return false to "آدرس سرور باید با https:// شروع شود"
         }
+        if (baseUrl.contains("ais-dev-")) {
+            return false to "لینک ais-dev فقط در مرورگر کار می‌کند؛ باید برنامه را Deploy کنید"
+        }
         val request = Request.Builder()
             .url("$baseUrl/api/health")
             .get()
@@ -46,7 +49,7 @@ class GeminiTranslatorClient(
                 val raw = response.body?.string() ?: ""
                 val contentType = response.header("Content-Type") ?: ""
                 if (contentType.contains("text/html", ignoreCase = true) || raw.trimStart().startsWith("<")) {
-                    return@use false to "این لینک عمومی نیست یا نیاز به Deploy دارد (کد ${response.code})"
+                    return@use false to "این لینک عمومی نیست یا هنوز Deploy نشده است (کد ${response.code})"
                 }
                 if (!response.isSuccessful) {
                     return@use false to "پاسخ نامعتبر از سرور (${response.code})"
@@ -56,7 +59,7 @@ class GeminiTranslatorClient(
                 val hasKey = json.optBoolean("hasKey", false)
                 when {
                     ok && hasKey -> true to "متصل شد! سرور فعال و آماده ترجمه بدون کلید است"
-                    ok && !hasKey -> false to "سرور روشن است اما کلید GEMINI_API_KEY در سرور تنظیم نشده"
+                    ok && !hasKey -> false to "سرور روشن است اما کلید GEMINI_API_KEY در Settings > Secrets تنظیم نشده"
                     else -> false to "سرور آماده نیست"
                 }
             }
@@ -74,13 +77,19 @@ class GeminiTranslatorClient(
             when (it) {
                 "audio/mpeg", "audio/x-mpeg" -> "audio/mp3"
                 "audio/x-m4a", "audio/m4a" -> "audio/mp4"
+                "audio/x-wav", "audio/vnd.wave" -> "audio/wav"
                 else -> it.ifBlank { "audio/wav" }
             }
         }
         val base64Audio = Base64.encodeToString(audioBytes, Base64.NO_WRAP)
 
         val cleanBackendUrl = backendUrlProvider().trim().trim('"', '\'').trimEnd('/')
-        val cleanKey = apiKey.trim().trim('"', '\'')
+        val cleanKey = apiKey
+            .substringAfter("GEMINI_API_KEY=", apiKey)
+            .replace("\"", "")
+            .replace("'", "")
+            .replace("\u0060", "")
+            .replace(Regex("\\s+"), "")
         val hasValidKey = cleanKey.isNotBlank() && cleanKey != "YOUR_GEMINI_API_KEY"
 
         var backendError: String? = null
@@ -94,7 +103,7 @@ class GeminiTranslatorClient(
         if (!hasValidKey) {
             return TranslationOutcome.Error(
                 backendError
-                    ?: "برای ترجمه، لینک سرور Deploy شده را در اپ وارد کنید یا GEMINI_API_KEY معتبر در GitHub Secrets ثبت کنید"
+                    ?: "لینک سرور Deploy شده را در تب اول وارد کنید یا یک GEMINI_API_KEY معتبر در GitHub Secrets ثبت کنید"
             )
         }
 
@@ -142,6 +151,12 @@ class GeminiTranslatorClient(
                         val errMsg = errObj?.optString("message", "") ?: ""
                         val lower = "$errStatus $errMsg".lowercase()
 
+                        if (lower.contains("location is not supported")) {
+                            return TranslationOutcome.Error(
+                                backendError ?: "دسترسی مستقیم به Gemini از این IP مجاز نیست؛ VPN یا سرور Deploy شده را فعال کنید"
+                            )
+                        }
+
                         val isKeyProblem = lower.contains("api key") ||
                             lower.contains("api_key_invalid") ||
                             lower.contains("permission_denied") ||
@@ -150,6 +165,9 @@ class GeminiTranslatorClient(
                             (response.code == 403 && !lower.contains("model"))
 
                         if (isKeyProblem) {
+                            if (backendError != null) {
+                                return TranslationOutcome.Error(backendError)
+                            }
                             val hint = errMsg.take(80).ifBlank { "کلید منقضی یا محدود شده" }
                             return TranslationOutcome.Error("کلید Gemini نامعتبر یا محدود شده است (${response.code}): $hint")
                         }

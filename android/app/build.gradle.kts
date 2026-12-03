@@ -13,18 +13,23 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
-        val apiKey = System.getenv("GEMINI_API_KEY")
-            ?.trim()
-            ?.replace("\"", "")
-            ?.replace("'", "")
-            ?.takeIf { it.isNotBlank() }
+        val rawKey = System.getenv("GEMINI_API_KEY") ?: ""
+        val apiKey = rawKey
+            .substringAfter("GEMINI_API_KEY=", rawKey)
+            .replace("\"", "")
+            .replace("'", "")
+            .replace("\u0060", "")
+            .replace(Regex("\\s+"), "")
+            .takeIf { it.isNotBlank() }
             ?: "YOUR_GEMINI_API_KEY"
-        val backendUrl = System.getenv("BACKEND_URL")
-            ?.trim()
-            ?.replace("\"", "")
-            ?.replace("'", "")
-            ?.trimEnd('/')
-            ?: ""
+        val rawBackendUrl = System.getenv("BACKEND_URL") ?: ""
+        val backendUrl = rawBackendUrl
+            .substringAfter("BACKEND_URL=", rawBackendUrl)
+            .replace("\"", "")
+            .replace("'", "")
+            .replace("\u0060", "")
+            .replace(Regex("\\s+"), "")
+            .trimEnd('/')
         buildConfigField("String", "GEMINI_API_KEY", "\"$apiKey\"")
         buildConfigField("String", "BACKEND_URL", "\"$backendUrl\"")
     }
