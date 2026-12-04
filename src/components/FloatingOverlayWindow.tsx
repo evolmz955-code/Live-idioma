@@ -307,7 +307,7 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
       ref={overlayRef}
       data-testid="floating-overlay-window"
       style={{
-        top: `${position.y}px`,
+        top: `${Math.max(12, Math.min(position.y, 580 - prefs.height))}px`,
         left: `${Math.max(6, Math.min(position.x, getStageWidth() - 6 - Math.min(prefs.width, getStageWidth() - 12)))}px`,
         width: `${prefs.width}px`,
         maxWidth: 'calc(100% - 12px)',

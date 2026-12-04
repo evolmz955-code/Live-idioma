@@ -37,11 +37,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Foreground Service که با استفاده از WindowManager پنجره شناور مترجم را
@@ -101,6 +107,8 @@ class FloatingTranslatorService : Service() {
     private var activeAudioSourceMode = "playback"
     @Volatile
     private var lastContextLine = ""
+    @Volatile
+    private var clearEpoch = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -297,6 +305,7 @@ class FloatingTranslatorService : Service() {
     }
 
     private fun clearCaptions() {
+        clearEpoch++
         spanishHistory.clear()
         persianHistory.clear()
         latestSpanish = ""
@@ -485,7 +494,15 @@ class FloatingTranslatorService : Service() {
         if (activeAudioSourceMode != "mic" && projection == null) return
 
         val captureHelper = AudioCaptureHelper(this, projection)
-        val audioChannel = Channel<CapturedAudioChunk>(capacity = Channel.CONFLATED)
+        val seqCounter = AtomicLong(0L)
+        val droppedSeqs = ConcurrentHashMap.newKeySet<Long>()
+        val audioChannel = Channel<Pair<Long, CapturedAudioChunk>>(
+            capacity = 6,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+            onUndeliveredElement = { (droppedSeq, _) ->
+                droppedSeqs.add(droppedSeq)
+            }
+        )
 
         producerJob?.cancel()
         consumerJob?.cancel()
@@ -500,12 +517,12 @@ class FloatingTranslatorService : Service() {
             tvDetectedLang.text = initialLabel
         }
 
-        // Producer: ضبط پیوسته و موازی با هم‌پوشانی ۳۵۰ میلی‌ثانیه‌ای برای جلوگیری از بریده شدن کلمات و کاهش شدید تاخیر
+        // Producer: ضبط پیوسته و سریع با قطعات ۱۱۵۰ میلی‌ثانیه‌ای و هم‌پوشانی ۲۵۰ میلی‌ثانیه‌ای
         producerJob = serviceScope.launch(Dispatchers.IO) {
             var digitalSilenceCount = 0
             val onChunk: (CapturedAudioChunk) -> Unit = { chunk ->
                 if (!isTranslationPaused) {
-                    val hasSpeechEnergy = chunk.isLikelySpeech && (chunk.rms >= 140.0 || chunk.peak >= 620)
+                    val hasSpeechEnergy = chunk.isLikelySpeech && (chunk.rms >= 42.0 || chunk.peak >= 220)
                     if (chunk.isDigitalSilence && captureHelper.isMediaAudioPlaying()) {
                         digitalSilenceCount++
                         if (digitalSilenceCount >= 3) {
@@ -521,7 +538,8 @@ class FloatingTranslatorService : Service() {
                     } else {
                         digitalSilenceCount = 0
                         if (hasSpeechEnergy) {
-                            audioChannel.trySend(chunk)
+                            val seq = seqCounter.incrementAndGet()
+                            audioChannel.trySend(seq to chunk)
                         }
                     }
                 }
@@ -529,16 +547,16 @@ class FloatingTranslatorService : Service() {
 
             if (activeAudioSourceMode == "mic") {
                 captureHelper.streamMicCaptureChunks(
-                    chunkDurationMs = 1450L,
-                    overlapMs = 350L,
+                    chunkDurationMs = 1150L,
+                    overlapMs = 250L,
                     shouldContinue = { isActive && activeAudioSourceMode == "mic" },
                     isPaused = { isTranslationPaused },
                     onChunk = onChunk
                 )
             } else {
                 captureHelper.streamPlaybackCaptureChunks(
-                    chunkDurationMs = 1450L,
-                    overlapMs = 350L,
+                    chunkDurationMs = 1150L,
+                    overlapMs = 250L,
                     shouldContinue = { isActive && activeAudioSourceMode != "mic" },
                     isPaused = { isTranslationPaused },
                     onChunk = onChunk
@@ -547,56 +565,115 @@ class FloatingTranslatorService : Service() {
             audioChannel.close()
         }
 
-        // Consumer: ترجمه موازی سریع‌ترین قطعه صوتی بدون عقب افتادن از ویدیو
+        // Consumer: ۲ ورکر موازی با حفظ ترتیب زمانی تا هیچ جمله‌ای حذف نشود و هم‌زمان با ویدیو پیش برود
         consumerJob = serviceScope.launch(Dispatchers.IO) {
             lastContextLine = ""
-            for (chunk in audioChannel) {
-                if (!isActive) break
-                if (isTranslationPaused) continue
+            val stateMutex = Mutex()
+            val uiMutex = Mutex()
+            val completedOutcomes = mutableMapOf<Long, Pair<Long, TranslationOutcome>>()
+            var nextEmitSeq = 1L
+            var lastEmittedNormEs = ""
+            var lastHandledEpoch = clearEpoch
 
-                when (val outcome = geminiClient.transcribeAndTranslate(chunk.wavBytes, "audio/wav", lastContextLine, preferLiveEndpoint = true)) {
-                    is TranslationOutcome.Success -> {
-                        val result = outcome.caption
-                        val newEs = result.spanish.trim()
-                        val newFa = result.persian.trim()
-                        if (newEs.isNotBlank() && newFa.isNotBlank() && !isTranslationPaused) {
-                            val normNew = newEs.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), "").replace(Regex("\\s+"), " ").trim()
-                            val normLast = spanishHistory.lastOrNull()?.lowercase()?.replace(Regex("[^\\p{L}\\p{N}\\s]"), "")?.replace(Regex("\\s+"), " ")?.trim() ?: ""
-                            val isDuplicate = normNew.isEmpty() || normNew == normLast
-                            if (!isDuplicate) {
-                                val anchor = result.heardText.ifBlank { newEs }
-                                lastContextLine = anchor.lines().lastOrNull()?.take(120) ?: anchor.take(120)
-                                withContext(Dispatchers.Main) {
-                                    spanishHistory.add(newEs)
-                                    persianHistory.add(newFa)
-                                    if (spanishHistory.size > 40) spanishHistory.removeAt(0)
-                                    if (persianHistory.size > 40) persianHistory.removeAt(0)
+            coroutineScope {
+                repeat(2) {
+                    launch {
+                        for ((seq, chunk) in audioChannel) {
+                            if (!isActive) break
+                            val epochAtStart = clearEpoch
+                            val outcome = if (isTranslationPaused) {
+                                TranslationOutcome.NoSpeech
+                            } else {
+                                val contextSnapshot = stateMutex.withLock { lastContextLine }
+                                geminiClient.transcribeAndTranslate(
+                                    chunk.wavBytes,
+                                    "audio/wav",
+                                    contextSnapshot,
+                                    preferLiveEndpoint = true
+                                )
+                            }
 
-                                    latestSpanish = spanishHistory.joinToString("\n")
-                                    latestPersian = persianHistory.joinToString("\n")
+                            stateMutex.withLock {
+                                completedOutcomes[seq] = epochAtStart to outcome
+                            }
 
-                                    val visibleEs = spanishHistory.takeLast(10).joinToString("\n")
-                                    val visibleFa = persianHistory.takeLast(10).joinToString("\n")
-                                    val headphoneSuffix = if (captureHelper.isHeadphoneConnected() && activeAudioSourceMode != "mic") " • هدفون" else ""
-                                    lastDetectedLanguage = result.detectedLanguage + headphoneSuffix
-                                    tvDetectedLang.text = lastDetectedLanguage
-                                    tvSpanish.text = visibleEs
-                                    tvPersian.text = visibleFa
-                                    captionScroll.post {
-                                        captionScroll.fullScroll(View.FOCUS_DOWN)
+                            var hadError = false
+                            uiMutex.withLock {
+                                val readyToEmit = mutableListOf<Pair<Long, TranslationOutcome>>()
+                                stateMutex.withLock {
+                                    while (true) {
+                                        if (droppedSeqs.remove(nextEmitSeq)) {
+                                            nextEmitSeq++
+                                            continue
+                                        }
+                                        val nextPair = completedOutcomes.remove(nextEmitSeq) ?: break
+                                        readyToEmit.add(nextPair)
+                                        nextEmitSeq++
+                                    }
+                                }
+
+                                for ((itemEpoch, item) in readyToEmit) {
+                                    if (itemEpoch != clearEpoch) continue
+                                    when (item) {
+                                        is TranslationOutcome.Success -> {
+                                            val result = item.caption
+                                            val newEs = result.spanish.trim()
+                                            val newFa = result.persian.trim()
+                                            if (newEs.isNotBlank() && newFa.isNotBlank() && !isTranslationPaused && itemEpoch == clearEpoch) {
+                                                val normNew = newEs.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), "").replace(Regex("\\s+"), " ").trim()
+                                                val isDuplicate = stateMutex.withLock {
+                                                    if (itemEpoch != lastHandledEpoch) {
+                                                        lastHandledEpoch = itemEpoch
+                                                        lastEmittedNormEs = ""
+                                                    }
+                                                    val dup = normNew.isEmpty() || normNew == lastEmittedNormEs
+                                                    if (!dup) {
+                                                        lastEmittedNormEs = normNew
+                                                        val anchor = result.heardText.ifBlank { newEs }
+                                                        lastContextLine = anchor.lines().lastOrNull()?.take(60) ?: anchor.take(60)
+                                                    }
+                                                    dup
+                                                }
+                                                if (!isDuplicate) {
+                                                    withContext(Dispatchers.Main) {
+                                                        spanishHistory.add(newEs)
+                                                        persianHistory.add(newFa)
+                                                        if (spanishHistory.size > 40) spanishHistory.removeAt(0)
+                                                        if (persianHistory.size > 40) persianHistory.removeAt(0)
+
+                                                        latestSpanish = spanishHistory.joinToString("\n")
+                                                        latestPersian = persianHistory.joinToString("\n")
+
+                                                        val visibleEs = spanishHistory.takeLast(10).joinToString("\n")
+                                                        val visibleFa = persianHistory.takeLast(10).joinToString("\n")
+                                                        val headphoneSuffix = if (captureHelper.isHeadphoneConnected() && activeAudioSourceMode != "mic") " • هدفون" else ""
+                                                        lastDetectedLanguage = result.detectedLanguage + headphoneSuffix
+                                                        tvDetectedLang.text = lastDetectedLanguage
+                                                        tvSpanish.text = visibleEs
+                                                        tvPersian.text = visibleFa
+                                                        captionScroll.post {
+                                                            captionScroll.fullScroll(View.FOCUS_DOWN)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        is TranslationOutcome.NoSpeech -> {
+                                            // سکوت یا موسیقی بدون گفتار: زیرنویس قبلی دست‌نخورده می‌ماند و توهم تولید نمی‌شود
+                                        }
+                                        is TranslationOutcome.Error -> {
+                                            hadError = true
+                                            withContext(Dispatchers.Main) {
+                                                tvDetectedLang.text = item.message
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            if (hadError) {
+                                delay(250L)
+                            }
                         }
-                    }
-                    is TranslationOutcome.NoSpeech -> {
-                        // سکوت یا موسیقی بدون گفتار: زیرنویس قبلی دست‌نخورده می‌ماند و توهم تولید نمی‌شود
-                    }
-                    is TranslationOutcome.Error -> {
-                        withContext(Dispatchers.Main) {
-                            tvDetectedLang.text = outcome.message
-                        }
-                        delay(350L)
                     }
                 }
             }

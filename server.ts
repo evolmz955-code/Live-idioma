@@ -69,15 +69,15 @@ async function startServer() {
         properties: {
           hasSpeech: {
             type: Type.BOOLEAN,
-            description: 'True ONLY if clear, intelligible human speech is audible.',
+            description: 'True if human speech is audible.',
           },
           heardText: {
             type: Type.STRING,
-            description: 'Exact short transcript of the spoken words heard in the original language. Empty if unclear/silence/music.',
+            description: 'Exact short transcript of the spoken words heard in the original language. Empty only if silence/noise/music.',
           },
           detectedLanguage: {
             type: Type.STRING,
-            description: 'Detected spoken language name in Persian (or "بدون گفتار").',
+            description: 'Spoken language name in Persian (e.g. انگلیسی, ژاپنی, فرانسوی, عربی, اسپانیایی, or بدون گفتار).',
           },
           spanish: {
             type: Type.STRING,
@@ -92,23 +92,22 @@ async function startServer() {
       };
 
       const cleanPrevious =
-        typeof previousTranscript === 'string' ? previousTranscript.trim().slice(-140) : '';
+        typeof previousTranscript === 'string' ? previousTranscript.trim().slice(-60) : '';
 
       const prompt = [
         'Listen to this short live video audio clip in ANY spoken language.',
-        'STRICT ACCURACY & ANTI-HALLUCINATION RULES:',
-        '1. First, set heardText to ONLY the exact human speech words you clearly hear in the original language. NEVER guess, paraphrase from silence, or invent greetings/filler.',
-        '2. If there is only silence, background music, sound effects, noise, or unintelligible mumble, set hasSpeech=false, heardText="", detectedLanguage="بدون گفتار", spanish="", persian="".',
-        '3. If clear human speech is heard, translate ONLY heardText accurately into concise natural Spanish (es-ES) and fluent Persian.',
+        '1. Transcribe every clearly audible spoken word verbatim into heardText (original language). Do NOT invent speech during pure silence or pure music.',
+        '2. If there is only silence, pure music, or noise with zero speech, set hasSpeech=false, heardText="", detectedLanguage="بدون گفتار", spanish="", persian="".',
+        '3. If ANY human speech is heard (even short phrases), translate heardText completely into concise natural Spanish (es-ES) and fluent Persian.',
         cleanPrevious
-          ? `Overlap context already shown (skip repeated prefix words if already covered, output only new words): "${cleanPrevious}"`
+          ? `Previous line shown: "${cleanPrevious}". Keep translating all new words in this clip; only omit if the entire clip is identical to that previous line.`
           : '',
         sourceHint ? `Source: ${sourceHint}` : '',
       ]
         .filter(Boolean)
         .join('\n');
 
-      const liveModels = ['gemini-4-hydrogen', 'gemini-2.5-flash', 'gemini-3.1-flash-lite'] as const;
+      const liveModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
       let rawText = '';
       let lastErr: unknown;
 
@@ -129,14 +128,12 @@ async function startServer() {
             },
             config: {
               systemInstruction:
-                'You are a real-time high-accuracy speech captioner. Transcribe heardText verbatim first, then translate cleanly to Spanish and Persian. Return hasSpeech:false for non-speech.',
+                'You are an ultra-fast, accurate real-time speech captioner. Transcribe heardText accurately first, then translate completely to Spanish (es-ES) and Persian. Only return hasSpeech:false when there is truly no speech.',
               responseMimeType: 'application/json',
               responseSchema: liveSchema,
-              ...(model === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
-                : model === 'gemini-2.5-flash'
-                ? { temperature: 0, thinkingConfig: { thinkingBudget: 0 } }
-                : { temperature: 0 }),
+              ...(model === 'gemini-3.1-flash-lite'
+                ? { temperature: 0, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
             },
           });
           rawText = (response.text ?? '{}').trim();
@@ -166,7 +163,7 @@ async function startServer() {
       const detectedLang = (parsed.detectedLanguage || 'خودکار').trim();
       const spanish = (parsed.spanish || '').trim();
       const persian = (parsed.persian || '').trim();
-      const hasSpeech = Boolean(parsed.hasSpeech) && !detectedLang.includes('بدون گفتار') && heard.length >= 2 && spanish.length > 0 && persian.length > 0;
+      const hasSpeech = Boolean(parsed.hasSpeech) && !detectedLang.includes('بدون گفتار') && heard.length >= 1 && spanish.length > 0 && persian.length > 0;
 
       if (!hasSpeech) {
         res.json({ hasSpeech: false, heardText: '', detectedLanguage: 'بدون گفتار', spanish: '', persian: '' });
@@ -277,7 +274,7 @@ async function startServer() {
         .join('\n');
 
       let rawText = '';
-      const multimodalModels = ['gemini-4-hydrogen', 'gemini-2.5-flash', 'gemini-3.1-flash-lite'] as const;
+      const multimodalModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
       let lastErr: unknown;
 
       for (const model of multimodalModels) {
@@ -300,11 +297,9 @@ async function startServer() {
                 'You are a strict, low-latency real-time bilingual subtitle engine. Output valid JSON matching the schema. Transcribe heardText faithfully first, then translate. Return segments: [] whenever there is no clear human speech.',
               responseMimeType: 'application/json',
               responseSchema: segmentSchema,
-              ...(model === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
-                : model === 'gemini-2.5-flash'
-                ? { temperature: 0, thinkingConfig: { thinkingBudget: 0 } }
-                : { temperature: 0 }),
+              ...(model === 'gemini-3.1-flash-lite'
+                ? { temperature: 0, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
             },
           });
           rawText = (response.text ?? '{}').trim();
@@ -494,7 +489,7 @@ async function startServer() {
         .join('\n');
 
       let rawText = '';
-      const fastModels = ['gemini-2.5-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
+      const fastModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
       let lastErr: unknown;
 
       for (const model of fastModels) {
@@ -506,11 +501,9 @@ async function startServer() {
               systemInstruction: 'You are a concise, accurate bilingual Spanish-Persian dictionary assistant. Always output valid JSON.',
               responseMimeType: 'application/json',
               responseSchema: wordSchema,
-              ...(model === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-                : model === 'gemini-2.5-flash'
-                ? { temperature: 0, thinkingConfig: { thinkingBudget: 0 } }
-                : { temperature: 0 }),
+              ...(model === 'gemini-3.1-flash-lite'
+                ? { temperature: 0, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
             },
           });
           rawText = (response.text ?? '{}').trim();

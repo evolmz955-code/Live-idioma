@@ -55,6 +55,7 @@ export const LiveCaptureStudio: React.FC<LiveCaptureStudioProps> = ({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const processRequestIdRef = useRef(0);
 
   const selectedSegments = segments.filter((s) => selectedSegmentIds.includes(s.id));
 
@@ -90,6 +91,7 @@ export const LiveCaptureStudio: React.FC<LiveCaptureStudioProps> = ({
       setError('فایل صوتی خالی است. لطفاً کمی طولانی‌تر ضبط کنید.');
       return;
     }
+    const requestId = ++processRequestIdRef.current;
     setIsProcessing(true);
     setError(null);
     setSavedFlag(false);
@@ -111,6 +113,8 @@ export const LiveCaptureStudio: React.FC<LiveCaptureStudioProps> = ({
         error?: string;
       };
 
+      if (processRequestIdRef.current !== requestId) return;
+
       if (!res.ok) {
         throw new Error(data.error || 'خطا در ترجمه و تبدیل گفتار');
       }
@@ -122,9 +126,12 @@ export const LiveCaptureStudio: React.FC<LiveCaptureStudioProps> = ({
         setError('گفتار واضحی در این بخش صوتی تشخیص داده نشد. دوباره امتحان کنید.');
       }
     } catch (err: unknown) {
+      if (processRequestIdRef.current !== requestId) return;
       setError(err instanceof Error ? err.message : 'خطا در برقراری ارتباط با سرور ترجمه');
     } finally {
-      setIsProcessing(false);
+      if (processRequestIdRef.current === requestId) {
+        setIsProcessing(false);
+      }
     }
   };
 
@@ -137,6 +144,13 @@ export const LiveCaptureStudio: React.FC<LiveCaptureStudioProps> = ({
       streamRef.current = null;
     }
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try {
+        if (recorderRef.current.state === 'paused') {
+          recorderRef.current.requestData();
+        }
+      } catch {
+        // Ignore if browser does not require flush
+      }
       recorderRef.current.stop();
     }
     setIsRecording(false);
@@ -338,12 +352,17 @@ export const LiveCaptureStudio: React.FC<LiveCaptureStudioProps> = ({
                 <span>ضبط صدای تب یوتیوب</span>
               </button>
 
-              <label className="flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-sm font-medium text-slate-100 transition-colors hover:bg-white/10">
+              <label
+                className={`flex min-h-[48px] items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-sm font-medium text-slate-100 transition-colors ${
+                  isProcessing ? 'pointer-events-none opacity-50' : 'cursor-pointer hover:bg-white/10'
+                }`}
+              >
                 <FileAudio className="h-4 w-4 text-amber-400" aria-hidden="true" />
                 <span>آپلود ویدیو یا صوت</span>
                 <input
                   type="file"
                   accept="audio/*,video/*"
+                  disabled={isProcessing}
                   onChange={handleFileUpload}
                   className="sr-only"
                 />

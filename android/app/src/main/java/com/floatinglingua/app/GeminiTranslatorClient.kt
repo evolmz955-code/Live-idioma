@@ -50,7 +50,7 @@ class GeminiTranslatorClient(
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
 
-    private val modelOrder = listOf("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.1-flash-lite")
+    private val modelOrder = listOf("gemini-3.1-flash-lite", "gemini-4-hydrogen")
 
     fun checkBackendHealth(rawUrl: String): Pair<Boolean, String> {
         val baseUrl = rawUrl.trim().trim('"', '\'').trimEnd('/')
@@ -134,7 +134,7 @@ class GeminiTranslatorClient(
         }
 
         val contextNote = if (previousContext.isNotBlank()) {
-            "\nOverlap context already shown (skip repeated prefix words if already covered, output only new words): \"$previousContext\""
+            "\nPrevious line shown: \"$previousContext\". Keep translating all new spoken words in this clip; only omit if the entire clip is identical to that previous line."
         } else ""
 
         val prompt = """
@@ -144,7 +144,7 @@ class GeminiTranslatorClient(
             2. If there is only silence, background music, sound effects, noise, or unintelligible mumble, return:
             {"hasSpeech": false, "heardText": "", "detectedLanguage": "بدون گفتار", "spanish": "", "persian": ""}
             3. If clear human speech is heard, translate ONLY heardText accurately into concise Spanish (es-ES) and fluent Persian:
-            {"hasSpeech": true, "heardText": "<exact words heard>", "detectedLanguage": "<language name in Persian>", "spanish": "<concise natural Spanish>", "persian": "<concise fluent Persian>"}.$contextNote
+            {"hasSpeech": true, "heardText": "<exact words heard>", "detectedLanguage": "<spoken language name in Persian, e.g. انگلیسی, ژاپنی, فرانسوی, عربی, اسپانیایی>", "spanish": "<concise natural Spanish>", "persian": "<concise fluent Persian>"}.$contextNote
         """.trimIndent()
 
         var lastError = backendError ?: "خطا در ارتباط با هوش مصنوعی"
@@ -163,13 +163,11 @@ class GeminiTranslatorClient(
                 }))
                 put("generationConfig", JSONObject().apply {
                     put("responseMimeType", "application/json")
-                    if (model == "gemini-2.5-flash") {
-                        put("temperature", 0.0)
-                        put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-                    } else if (model == "gemini-4-hydrogen") {
-                        put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
+                    if (model == "gemini-4-hydrogen") {
+                        put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
                     } else {
                         put("temperature", 0.0)
+                        put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
                     }
                 })
             }
@@ -249,7 +247,7 @@ class GeminiTranslatorClient(
                     val spanish = parsed.optString("spanish", "").trim()
                     val persian = parsed.optString("persian", "").trim()
 
-                    if (!hasSpeech || detected.contains("بدون گفتار") || heardText.length < 2 || spanish.isBlank() || persian.isBlank()) {
+                    if (!hasSpeech || detected.contains("بدون گفتار") || heardText.isEmpty() || spanish.isBlank() || persian.isBlank()) {
                         return TranslationOutcome.NoSpeech
                     }
 
@@ -307,7 +305,7 @@ class GeminiTranslatorClient(
                         val detected = json.optString("detectedLanguage", "خودکار").trim()
                         val es = json.optString("spanish", "").trim()
                         val fa = json.optString("persian", "").trim()
-                        return if (!hasSpeech || detected.contains("بدون گفتار") || heard.length < 2 || es.isBlank() || fa.isBlank()) {
+                        return if (!hasSpeech || detected.contains("بدون گفتار") || heard.isEmpty() || es.isBlank() || fa.isBlank()) {
                             TranslationOutcome.NoSpeech
                         } else {
                             TranslationOutcome.Success(BilingualCaption(detected, es, fa, heard))
@@ -465,13 +463,11 @@ class GeminiTranslatorClient(
                     }))
                     put("generationConfig", JSONObject().apply {
                         put("responseMimeType", "application/json")
-                        if (model == "gemini-2.5-flash") {
-                            put("temperature", 0.0)
-                            put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-                        } else if (model == "gemini-4-hydrogen") {
+                        if (model == "gemini-4-hydrogen") {
                             put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
                         } else {
                             put("temperature", 0.0)
+                            put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
                         }
                     })
                 }

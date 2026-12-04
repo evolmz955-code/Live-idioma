@@ -62,8 +62,8 @@ class AudioCaptureHelper(
 
     @SuppressLint("MissingPermission")
     fun streamPlaybackCaptureChunks(
-        chunkDurationMs: Long = 1450L,
-        overlapMs: Long = 350L,
+        chunkDurationMs: Long = 1150L,
+        overlapMs: Long = 250L,
         shouldContinue: () -> Boolean,
         isPaused: () -> Boolean,
         onChunk: (CapturedAudioChunk) -> Unit
@@ -162,8 +162,8 @@ class AudioCaptureHelper(
 
     @SuppressLint("MissingPermission")
     fun streamMicCaptureChunks(
-        chunkDurationMs: Long = 1450L,
-        overlapMs: Long = 350L,
+        chunkDurationMs: Long = 1150L,
+        overlapMs: Long = 250L,
         shouldContinue: () -> Boolean,
         isPaused: () -> Boolean,
         onChunk: (CapturedAudioChunk) -> Unit
@@ -343,7 +343,7 @@ class AudioCaptureHelper(
             frameCount++
             if (frameCount >= frameSamples) {
                 val frameRms = sqrt(frameSumSq / frameCount)
-                if (frameRms >= 155.0) {
+                if (frameRms >= 55.0) {
                     activeFrames++
                 }
                 frameSumSq = 0.0
@@ -352,10 +352,10 @@ class AudioCaptureHelper(
         }
 
         val rms = if (sampleCount > 0) sqrt(sumSq / sampleCount) else 0.0
-        val isLikelySpeech = activeFrames >= 3 && (rms >= 140.0 || peak >= 620)
+        val isLikelySpeech = activeFrames >= 2 && (rms >= 42.0 || peak >= 220)
         // تقویت ملایم صدای کم‌حجم ویدیوها برای تشخیص دقیق‌تر بدون اعوجاج
-        val finalPcm = if (isLikelySpeech && peak in 450..11500) {
-            val gain = (17500f / peak.toFloat()).coerceIn(1.0f, 4.2f)
+        val finalPcm = if (isLikelySpeech && peak in 160..12000) {
+            val gain = (18000f / peak.toFloat()).coerceIn(1.0f, 6.0f)
             applyGainPcm16(outPcm, gain)
         } else {
             outPcm
