@@ -156,26 +156,14 @@ class FloatingTranslatorService : Service() {
             if (::overlayView.isInitialized && overlayView.isAttachedToWindow) {
                 windowManager.updateViewLayout(overlayView, layoutParams)
             }
-            if (sourceChanged && mediaProjection != null) {
-                startLiveAudioTranslationLoop()
+            if (sourceChanged) {
+                if (activeAudioSourceMode == "mic" || mediaProjection != null) {
+                    startLiveAudioTranslationLoop()
+                } else {
+                    tvDetectedLang.text = "برای ضبط صدای داخلی، پنجره را ببندید و دوباره باز کنید"
+                }
             }
             return START_STICKY
-        }
-
-        val notification = buildForegroundNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val hasMicPerm = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPerm) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            }
-            startForeground(NOTIFICATION_ID, notification, fgType)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
         }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -186,14 +174,45 @@ class FloatingTranslatorService : Service() {
             @Suppress("DEPRECATION")
             intent?.getParcelableExtra(EXTRA_RESULT_DATA)
         }
+        val hasProjectionToken = (resultCode == Activity.RESULT_OK && resultData != null)
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
 
-        if (resultCode == Activity.RESULT_OK && resultData != null) {
+        val notification = buildForegroundNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val fgType = when {
+                hasProjectionToken && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPerm ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                hasProjectionToken ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPerm ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                else -> 0
+            }
+            if (fgType != 0) {
+                startForeground(NOTIFICATION_ID, notification, fgType)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        if (hasProjectionToken && resultData != null) {
             val projectionManager =
                 getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val projection = projectionManager.getMediaProjection(resultCode, resultData)
             projection?.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
             mediaProjection = projection
             startLiveAudioTranslationLoop()
+        } else if (activeAudioSourceMode == "mic") {
+            if (hasMicPerm) {
+                startLiveAudioTranslationLoop()
+            } else {
+                tvDetectedLang.text = "مجوز میکروفون لازم است — از تنظیمات گوشی فعال کنید"
+            }
         }
 
         return START_STICKY
@@ -331,26 +350,55 @@ class FloatingTranslatorService : Service() {
     }
 
     private fun attachResizeTouchListener(resizeHandle: View) {
-        var initialW = 0
-        var initialH = 0
+        var initialWidthPx = 0
+        var initialScrollHeightPx = 0
         var initialTouchX = 0f
         var initialTouchY = 0f
 
         resizeHandle.setOnTouchListener { _, event ->
+            val density = resources.displayMetrics.density
+            val minW = (240 * density).toInt()
+            val maxW = (395 * density).toInt()
+            val minH = (100 * density).toInt()
+            val maxH = (320 * density).toInt()
+            val isRtl = panelView.layoutDirection == View.LAYOUT_DIRECTION_RTL
+
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    initialW = panelView.width.coerceAtLeast(680)
-                    initialH = panelView.height.coerceAtLeast(520)
+                    initialWidthPx = panelView.width.coerceIn(minW, maxW)
+                    initialScrollHeightPx = captionScroll.height.coerceIn(minH, maxH)
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val newW = (initialW + (event.rawX - initialTouchX).toInt()).coerceIn(620, 1020)
-                    val newH = (initialH + (event.rawY - initialTouchY).toInt()).coerceIn(480, 1280)
-                    layoutParams.width = newW
-                    layoutParams.height = newH
+                    val rawDx = (event.rawX - initialTouchX).toInt()
+                    val signedDx = if (isRtl) -rawDx else rawDx
+                    val dy = (event.rawY - initialTouchY).toInt()
+                    val newW = (initialWidthPx + signedDx).coerceIn(minW, maxW)
+                    val newH = (initialScrollHeightPx + dy).coerceIn(minH, maxH)
+
+                    val panelLp = panelView.layoutParams
+                    panelLp.width = newW
+                    panelView.layoutParams = panelLp
+
+                    val scrollLp = captionScroll.layoutParams
+                    scrollLp.height = newH
+                    captionScroll.layoutParams = scrollLp
+
+                    layoutParams.width = WindowManager.LayoutParams.WRAP_CONTENT
+                    layoutParams.height = WindowManager.LayoutParams.WRAP_CONTENT
                     windowManager.updateViewLayout(overlayView, layoutParams)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val widthDp = (panelView.width / density).toInt().coerceIn(240, 395)
+                    val captionDp = (captionScroll.height / density).toInt().coerceIn(100, 320)
+                    getSharedPreferences("live_idioma_prefs", MODE_PRIVATE)
+                        .edit()
+                        .putInt("windowWidthDp", widthDp)
+                        .putInt("captionHeightDp", captionDp)
+                        .apply()
                     true
                 }
                 else -> false
@@ -360,7 +408,11 @@ class FloatingTranslatorService : Service() {
 
     private fun applyWindowAppearance(colorHex: String, opacityPercent: Int) {
         val alpha = ((opacityPercent.coerceIn(25, 98) / 100f) * 255).toInt()
-        val parsed = android.graphics.Color.parseColor(colorHex)
+        val parsed = try {
+            android.graphics.Color.parseColor(colorHex)
+        } catch (_: Exception) {
+            android.graphics.Color.parseColor("#090B10")
+        }
         val tinted = android.graphics.Color.argb(
             alpha,
             android.graphics.Color.red(parsed),
@@ -378,11 +430,11 @@ class FloatingTranslatorService : Service() {
     private fun applyWindowSize(widthDp: Int, captionHeightDp: Int) {
         val density = resources.displayMetrics.density
         val panelLp = panelView.layoutParams
-        panelLp.width = (widthDp.coerceIn(240, 420) * density).toInt()
+        panelLp.width = (widthDp.coerceIn(240, 395) * density).toInt()
         panelView.layoutParams = panelLp
 
         val scrollLp = captionScroll.layoutParams
-        scrollLp.height = (captionHeightDp.coerceIn(100, 300) * density).toInt()
+        scrollLp.height = (captionHeightDp.coerceIn(100, 320) * density).toInt()
         captionScroll.layoutParams = scrollLp
     }
 
@@ -390,6 +442,8 @@ class FloatingTranslatorService : Service() {
         isCollapsedToBubble = collapse
         bubbleView.visibility = if (collapse) View.VISIBLE else View.GONE
         panelView.visibility = if (collapse) View.GONE else View.VISIBLE
+        layoutParams.width = WindowManager.LayoutParams.WRAP_CONTENT
+        layoutParams.height = WindowManager.LayoutParams.WRAP_CONTENT
         windowManager.updateViewLayout(overlayView, layoutParams)
     }
 
@@ -752,8 +806,20 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     Toast.makeText(this, "اجازه دسترسی به میکروفون داده نشد", Toast.LENGTH_SHORT).show()
                 }
-            } else {
+            } else if ((prefs.getString("audioSourceMode", "playback") ?: "playback") == "mic") {
+                if (hasMicPermission()) {
+                    val serviceIntent = Intent(this, FloatingTranslatorService::class.java).apply {
+                        action = FloatingTranslatorService.ACTION_START
+                    }
+                    ContextCompat.startForegroundService(this, serviceIntent)
+                    moveTaskToBack(true)
+                } else {
+                    Toast.makeText(this, "برای حالت میکروفون، اجازه دسترسی به صدا را تأیید کنید", Toast.LENGTH_SHORT).show()
+                }
+            } else if (hasMicPermission()) {
                 requestScreenAudioProjection()
+            } else {
+                Toast.makeText(this, "برای ضبط صدای ویدیو، اجازه دسترسی به صدا را تأیید کنید", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -1686,13 +1752,22 @@ class AudioCaptureHelper(
         )
         val minBuf = if (rawMinBuf > 0) rawMinBuf else 4096
 
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            targetSampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2
-        )
+        val recorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                targetSampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            return null
+        }
 
         val pcmStream = ByteArrayOutputStream()
         val buffer = ByteArray(minBuf)

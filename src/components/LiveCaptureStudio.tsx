@@ -129,12 +129,15 @@ export const LiveCaptureStudio: React.FC<LiveCaptureStudioProps> = ({
   };
 
   const stopRecording = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      streamRef.current = null;
+    }
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
       recorderRef.current.stop();
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
     }
     setIsRecording(false);
     setIsTranslationPaused(false);
@@ -162,10 +165,17 @@ export const LiveCaptureStudio: React.FC<LiveCaptureStudioProps> = ({
       const recorder = new MediaRecorder(stream);
       recorderRef.current = recorder;
 
+      stream.getAudioTracks().forEach((track) => {
+        track.onended = () => stopRecording();
+      });
+
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunksRef.current.push(e.data);
       };
       recorder.onstop = async () => {
+        setIsRecording(false);
+        setIsTranslationPaused(false);
+        setRecordingMode(null);
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
         await processAudioBlob(blob, `Recorded from ${sourceApp} via microphone`);
       };
@@ -198,11 +208,24 @@ export const LiveCaptureStudio: React.FC<LiveCaptureStudioProps> = ({
       const recorder = new MediaRecorder(audioOnlyStream);
       recorderRef.current = recorder;
 
+      audioTracks.forEach((track) => {
+        track.onended = () => stopRecording();
+      });
+
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunksRef.current.push(e.data);
       };
       recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
+        if (streamRef.current) {
+          streamRef.current.getTracks().forEach((t) => {
+            t.onended = null;
+            t.stop();
+          });
+          streamRef.current = null;
+        }
+        setIsRecording(false);
+        setIsTranslationPaused(false);
+        setRecordingMode(null);
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
         await processAudioBlob(blob, 'Captured from browser tab audio');
       };

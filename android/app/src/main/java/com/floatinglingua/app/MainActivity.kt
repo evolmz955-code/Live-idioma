@@ -119,8 +119,20 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     Toast.makeText(this, "اجازه دسترسی به میکروفون داده نشد", Toast.LENGTH_SHORT).show()
                 }
-            } else {
+            } else if ((prefs.getString("audioSourceMode", "playback") ?: "playback") == "mic") {
+                if (hasMicPermission()) {
+                    val serviceIntent = Intent(this, FloatingTranslatorService::class.java).apply {
+                        action = FloatingTranslatorService.ACTION_START
+                    }
+                    ContextCompat.startForegroundService(this, serviceIntent)
+                    moveTaskToBack(true)
+                } else {
+                    Toast.makeText(this, "برای حالت میکروفون، اجازه دسترسی به صدا را تأیید کنید", Toast.LENGTH_SHORT).show()
+                }
+            } else if (hasMicPermission()) {
                 requestScreenAudioProjection()
+            } else {
+                Toast.makeText(this, "برای ضبط صدای ویدیو، اجازه دسترسی به صدا را تأیید کنید", Toast.LENGTH_SHORT).show()
             }
         }
 

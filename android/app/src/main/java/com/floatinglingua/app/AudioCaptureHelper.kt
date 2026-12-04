@@ -235,13 +235,22 @@ class AudioCaptureHelper(
         )
         val minBuf = if (rawMinBuf > 0) rawMinBuf else 4096
 
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            targetSampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2
-        )
+        val recorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                targetSampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            return null
+        }
 
         val pcmStream = ByteArrayOutputStream()
         val buffer = ByteArray(minBuf)
