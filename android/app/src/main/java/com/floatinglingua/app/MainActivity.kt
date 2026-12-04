@@ -2,6 +2,7 @@ package com.floatinglingua.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -15,7 +16,12 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextPaint
 import android.text.TextWatcher
+import android.text.method.LinkMovementMethod
+import android.text.style.ClickableSpan
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -358,6 +364,33 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        val btnSourcePlayback = findViewById<Button>(R.id.btn_source_playback)
+        val btnSourceMic = findViewById<Button>(R.id.btn_source_mic)
+        val tvSourceHint = findViewById<TextView>(R.id.tv_source_hint)
+        fun refreshSourceButtons(mode: String) {
+            val isPlayback = mode != "mic"
+            btnSourcePlayback.setBackgroundColor(Color.parseColor(if (isPlayback) "#38BDF8" else "#1E293B"))
+            btnSourcePlayback.setTextColor(Color.parseColor(if (isPlayback) "#090B10" else "#F8FAFC"))
+            btnSourceMic.setBackgroundColor(Color.parseColor(if (!isPlayback) "#38BDF8" else "#1E293B"))
+            btnSourceMic.setTextColor(Color.parseColor(if (!isPlayback) "#090B10" else "#F8FAFC"))
+            tvSourceHint.text = if (isPlayback) {
+                "حالت هدفون و اسپیکر: صدای داخلی ویدیوها بدون نویز محیط ضبط و ترجمه می‌شود"
+            } else {
+                "حالت میکروفون: مناسب مواقعی که اپلیکیشن خاصی ضبط صدای داخلی روی هدفون را محدود کرده است"
+            }
+        }
+        refreshSourceButtons(prefs.getString("audioSourceMode", "playback") ?: "playback")
+        btnSourcePlayback.setOnClickListener {
+            prefs.edit().putString("audioSourceMode", "playback").apply()
+            refreshSourceButtons("playback")
+            notifyServicePrefsChanged()
+        }
+        btnSourceMic.setOnClickListener {
+            prefs.edit().putString("audioSourceMode", "mic").apply()
+            refreshSourceButtons("mic")
+            notifyServicePrefsChanged()
+        }
     }
 
     private fun notifyServicePrefsChanged() {
@@ -517,6 +550,11 @@ class MainActivity : AppCompatActivity() {
                     tvCaptureStatus.text = "ترجمه آماده است"
                 }
             }
+            is TranslationOutcome.NoSpeech -> {
+                withContext(Dispatchers.Main) {
+                    tvCaptureStatus.text = "گفتار واضحی در این صدا تشخیص داده نشد"
+                }
+            }
             is TranslationOutcome.Error -> {
                 withContext(Dispatchers.Main) {
                     tvCaptureStatus.text = outcome.message
@@ -581,19 +619,23 @@ class MainActivity : AppCompatActivity() {
                 textSize = 12f
             }
             val esTv = TextView(this).apply {
-                text = item.spanish
+                text = makeWordsClickable(item.spanish, isSpanish = true)
                 setTextColor(Color.parseColor("#F8FAFC"))
                 textSize = 14f
+                setLineSpacing(4f * density, 1f)
                 textDirection = View.TEXT_DIRECTION_LTR
-                setTextIsSelectable(true)
+                movementMethod = LinkMovementMethod.getInstance()
+                highlightColor = Color.parseColor("#3338BDF8")
                 setPadding(0, (6 * density).toInt(), 0, (6 * density).toInt())
             }
             val faTv = TextView(this).apply {
-                text = item.persian
+                text = makeWordsClickable(item.persian, isSpanish = false)
                 setTextColor(Color.parseColor("#BAE6FD"))
                 textSize = 14f
+                setLineSpacing(4f * density, 1f)
                 textDirection = View.TEXT_DIRECTION_RTL
-                setTextIsSelectable(true)
+                movementMethod = LinkMovementMethod.getInstance()
+                highlightColor = Color.parseColor("#3338BDF8")
                 setPadding(0, 0, 0, (8 * density).toInt())
             }
 
@@ -638,6 +680,88 @@ class MainActivity : AppCompatActivity() {
             card.addView(faTv)
             card.addView(btnRow)
             archiveListContainer.addView(card)
+        }
+    }
+
+    private fun makeWordsClickable(text: String, isSpanish: Boolean): SpannableString {
+        val spannable = SpannableString(text)
+        val wordRegex = Regex("[\\p{L}\\p{N}\\p{M}]+(?:['’\\-\\u200C][\\p{L}\\p{N}\\p{M}]+)*")
+        for (match in wordRegex.findAll(text)) {
+            val clickedWord = match.value
+            val start = match.range.first
+            val end = match.range.last + 1
+            val span = object : ClickableSpan() {
+                override fun onClick(widget: View) {
+                    showWordMeaningDialog(clickedWord, text, isSpanish)
+                }
+
+                override fun updateDrawState(ds: TextPaint) {
+                    ds.isUnderlineText = false
+                }
+            }
+            spannable.setSpan(span, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return spannable
+    }
+
+    private fun showWordMeaningDialog(word: String, sentence: String, isSpanish: Boolean) {
+        var speakTarget = if (isSpanish) word else ""
+        val messageView = TextView(this).apply {
+            text = "در حال دریافت معنی و توضیح «$word»..."
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 14f
+            val pad = (18 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, pad / 2)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("معنی کلمه: $word")
+            .setView(messageView)
+            .setPositiveButton("تلفظ ES") { _, _ ->
+                if (speakTarget.isNotBlank()) {
+                    ttsSpeaker.speakSpanish(speakTarget)
+                }
+            }
+            .setNegativeButton("بستن", null)
+            .create()
+
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.visibility =
+            if (speakTarget.isNotBlank()) View.VISIBLE else View.GONE
+
+        uiScope.launch(Dispatchers.IO) {
+            when (val result = geminiClient.lookupWordMeaning(word, sentence, isSpanish)) {
+                is WordLookupOutcome.Success -> {
+                    val info = result.info
+                    if (info.spanishEquivalent.isNotBlank()) {
+                        speakTarget = info.spanishEquivalent
+                    }
+                    val lines = buildString {
+                        append("نقش: ").append(info.partOfSpeech).append("\n\n")
+                        append("معنی: ").append(info.meaningPersian)
+                        if (info.spanishEquivalent.isNotBlank() && !isSpanish) {
+                            append("\n\nمعادل اسپانیایی: ").append(info.spanishEquivalent)
+                        }
+                        if (info.contextNote.isNotBlank()) {
+                            append("\n\nکاربرد در جمله:\n").append(info.contextNote)
+                        }
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (dialog.isShowing) {
+                            messageView.text = lines
+                            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.visibility =
+                                if (speakTarget.isNotBlank()) View.VISIBLE else View.GONE
+                        }
+                    }
+                }
+                is WordLookupOutcome.Error -> {
+                    withContext(Dispatchers.Main) {
+                        if (dialog.isShowing) {
+                            messageView.text = result.message
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 package com.floatinglingua.app
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.speech.tts.TextToSpeech
 import android.speech.tts.Voice
 import java.util.Locale
@@ -14,6 +15,12 @@ class TtsSpeaker(context: Context) : TextToSpeech.OnInitListener {
     override fun onInit(status: Int) {
         ready = (status == TextToSpeech.SUCCESS)
         if (ready) {
+            tts.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
             val spainLocale = Locale("es", "ES")
             tts.language = spainLocale
             // قفل کردن یک صدای طبیعی و ثابت اسپانیایی (اسپانیا)

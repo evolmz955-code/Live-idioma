@@ -7,6 +7,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class BilingualCaption(
@@ -17,16 +18,33 @@ data class BilingualCaption(
 
 sealed class TranslationOutcome {
     data class Success(val caption: BilingualCaption) : TranslationOutcome()
+    object NoSpeech : TranslationOutcome()
     data class Error(val message: String) : TranslationOutcome()
+}
+
+data class WordMeaningInfo(
+    val word: String,
+    val partOfSpeech: String,
+    val meaningPersian: String,
+    val spanishEquivalent: String,
+    val contextNote: String
+)
+
+sealed class WordLookupOutcome {
+    data class Success(val info: WordMeaningInfo) : WordLookupOutcome()
+    data class Error(val message: String) : WordLookupOutcome()
 }
 
 class GeminiTranslatorClient(
     private val apiKey: String,
     private val backendUrlProvider: () -> String = { "" }
 ) {
+    private val wordCache = ConcurrentHashMap<String, WordMeaningInfo>()
+
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
     // gemini-2.5-flash پشتیبانی پایدار از صوت روی کلیدهای استاندارد Google AI Studio دارد
@@ -68,7 +86,11 @@ class GeminiTranslatorClient(
         }
     }
 
-    fun transcribeAndTranslate(audioBytes: ByteArray, mimeType: String = "audio/wav"): TranslationOutcome {
+    fun transcribeAndTranslate(
+        audioBytes: ByteArray,
+        mimeType: String = "audio/wav",
+        previousContext: String = ""
+    ): TranslationOutcome {
         if (audioBytes.size > 14 * 1024 * 1024) {
             return TranslationOutcome.Error("حجم فایل صوتی باید کمتر از ۱۴ مگابایت باشد")
         }
@@ -94,8 +116,9 @@ class GeminiTranslatorClient(
 
         var backendError: String? = null
         if (cleanBackendUrl.startsWith("http://") || cleanBackendUrl.startsWith("https://")) {
-            when (val proxyResult = transcribeViaBackend(cleanBackendUrl, base64Audio, normalizedMime)) {
+            when (val proxyResult = transcribeViaBackend(cleanBackendUrl, base64Audio, normalizedMime, previousContext)) {
                 is TranslationOutcome.Success -> return proxyResult
+                is TranslationOutcome.NoSpeech -> return TranslationOutcome.NoSpeech
                 is TranslationOutcome.Error -> backendError = proxyResult.message
             }
         }
@@ -107,30 +130,46 @@ class GeminiTranslatorClient(
             )
         }
 
-        val prompt = """
-            Listen to this short video or voice audio clip in ANY spoken language.
-            Return JSON with keys: detectedLanguage (in Persian), spanish (natural Spanish text), persian (fluent Persian translation).
-        """.trimIndent()
+        val contextNote = if (previousContext.isNotBlank()) {
+            "\nPrevious caption already displayed (do NOT repeat it, only output NEW words spoken after it): \"$previousContext\""
+        } else ""
 
-        val bodyJson = JSONObject().apply {
-            put("contents", JSONArray().put(JSONObject().apply {
-                put("parts", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("inlineData", JSONObject().apply {
-                            put("mimeType", normalizedMime)
-                            put("data", base64Audio)
-                        })
-                    })
-                    put(JSONObject().put("text", prompt))
-                })
-            }))
-            put("generationConfig", JSONObject().apply {
-                put("responseMimeType", "application/json")
-            })
-        }
+        val prompt = """
+            Listen to this short audio clip from a video in ANY spoken language.
+            STRICT ANTI-HALLUCINATION RULE: Only transcribe and translate CLEAR, AUDIBLE human speech.
+            If there is only silence, music, background noise, or unclear/unintelligible sounds, return:
+            {"hasSpeech": false, "detectedLanguage": "بدون گفتار", "spanish": "", "persian": ""}
+            NEVER invent greetings, filler phrases, or imaginary dialogue.
+            Otherwise return JSON: {"hasSpeech": true, "detectedLanguage": "<language name in Persian>", "spanish": "<concise natural Spanish>", "persian": "<concise fluent Persian>"}.$contextNote
+        """.trimIndent()
 
         var lastError = backendError ?: "خطا در ارتباط با هوش مصنوعی"
         for (model in modelOrder) {
+            val bodyJson = JSONObject().apply {
+                put("contents", JSONArray().put(JSONObject().apply {
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("inlineData", JSONObject().apply {
+                                put("mimeType", normalizedMime)
+                                put("data", base64Audio)
+                            })
+                        })
+                        put(JSONObject().put("text", prompt))
+                    })
+                }))
+                put("generationConfig", JSONObject().apply {
+                    put("responseMimeType", "application/json")
+                    if (model == "gemini-2.5-flash") {
+                        put("temperature", 0.0)
+                        put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                    } else if (model == "gemini-4-hydrogen") {
+                        put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+                    } else {
+                        put("temperature", 0.0)
+                    }
+                })
+            }
+
             val endpoint =
                 "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$cleanKey"
             val request = Request.Builder()
@@ -200,11 +239,20 @@ class GeminiTranslatorClient(
                         rawText
                     }
                     val parsed = JSONObject(jsonBody)
+                    val hasSpeech = parsed.optBoolean("hasSpeech", true)
+                    val detected = parsed.optString("detectedLanguage", "خودکار").trim()
+                    val spanish = parsed.optString("spanish", "").trim()
+                    val persian = parsed.optString("persian", "").trim()
+
+                    if (!hasSpeech || detected.contains("بدون گفتار") || spanish.isBlank() || persian.isBlank()) {
+                        return TranslationOutcome.NoSpeech
+                    }
+
                     return TranslationOutcome.Success(
                         BilingualCaption(
-                            detectedLanguage = parsed.optString("detectedLanguage", "خودکار"),
-                            spanish = parsed.optString("spanish", ""),
-                            persian = parsed.optString("persian", "")
+                            detectedLanguage = detected,
+                            spanish = spanish,
+                            persian = persian
                         )
                     )
                 }
@@ -218,12 +266,16 @@ class GeminiTranslatorClient(
     private fun transcribeViaBackend(
         baseUrl: String,
         base64Audio: String,
-        mimeType: String
+        mimeType: String,
+        previousContext: String
     ): TranslationOutcome {
         val payload = JSONObject().apply {
             put("audioBase64", base64Audio)
             put("mimeType", mimeType)
             put("sourceHint", "Android")
+            if (previousContext.isNotBlank()) {
+                put("previousSpanish", previousContext)
+            }
         }
         val request = Request.Builder()
             .url("$baseUrl/api/transcribe-translate")
@@ -251,7 +303,10 @@ class GeminiTranslatorClient(
                 }
 
                 val root = JSONObject(raw)
-                val detected = root.optString("detectedLanguage", "خودکار")
+                val detected = root.optString("detectedLanguage", "خودکار").trim()
+                if (detected.contains("بدون گفتار")) {
+                    return@use TranslationOutcome.NoSpeech
+                }
                 val segments = root.optJSONArray("segments")
                 val spanishList = mutableListOf<String>()
                 val persianList = mutableListOf<String>()
@@ -261,13 +316,19 @@ class GeminiTranslatorClient(
                         val seg = segments.optJSONObject(i) ?: continue
                         val es = seg.optString("spanish", "").trim()
                         val fa = seg.optString("persian", "").trim()
-                        if (es.isNotEmpty()) spanishList.add(es)
-                        if (fa.isNotEmpty()) persianList.add(fa)
+                        if (es.isNotEmpty() && fa.isNotEmpty()) {
+                            spanishList.add(es)
+                            persianList.add(fa)
+                        }
                     }
                 }
 
-                val spanishText = spanishList.joinToString("\n").ifBlank { root.optString("spanish", "") }
-                val persianText = persianList.joinToString("\n").ifBlank { root.optString("persian", "") }
+                val spanishText = spanishList.joinToString("\n").ifBlank { root.optString("spanish", "").trim() }
+                val persianText = persianList.joinToString("\n").ifBlank { root.optString("persian", "").trim() }
+
+                if (spanishText.isBlank() || persianText.isBlank()) {
+                    return@use TranslationOutcome.NoSpeech
+                }
 
                 TranslationOutcome.Success(
                     BilingualCaption(
@@ -279,6 +340,152 @@ class GeminiTranslatorClient(
             }
         } catch (_: Exception) {
             TranslationOutcome.Error("اتصال به سرور برنامه برقرار نشد")
+        }
+    }
+
+    fun lookupWordMeaning(
+        word: String,
+        sentence: String,
+        isSpanish: Boolean
+    ): WordLookupOutcome {
+        val cleanWord = word.trim()
+        if (cleanWord.isEmpty()) return WordLookupOutcome.Error("کلمه معتبری انتخاب نشد")
+
+        val cacheKey = "${if (isSpanish) "es" else "fa"}:${cleanWord.lowercase()}:${sentence.take(80)}"
+        wordCache[cacheKey]?.let { return WordLookupOutcome.Success(it) }
+
+        val cleanBackendUrl = backendUrlProvider().trim().trim('"', '\'').trimEnd('/')
+        if (cleanBackendUrl.startsWith("http://") || cleanBackendUrl.startsWith("https://")) {
+            val payload = JSONObject().apply {
+                put("word", cleanWord)
+                put("sentence", sentence.take(400))
+                put("isSpanish", isSpanish)
+            }
+            val request = Request.Builder()
+                .url("$cleanBackendUrl/api/word-meaning")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            try {
+                client.newCall(request).execute().use { response ->
+                    val raw = response.body?.string() ?: ""
+                    if (response.isSuccessful && !raw.trimStart().startsWith("<")) {
+                        val json = JSONObject(raw)
+                        val meaning = json.optString("meaningPersian", "").trim()
+                        if (meaning.isNotEmpty()) {
+                            val info = WordMeaningInfo(
+                                word = json.optString("word", cleanWord),
+                                partOfSpeech = json.optString("partOfSpeech", "واژه"),
+                                meaningPersian = meaning,
+                                spanishEquivalent = json.optString("spanishEquivalent", if (isSpanish) cleanWord else ""),
+                                contextNote = json.optString("contextNote", "")
+                            )
+                            wordCache[cacheKey] = info
+                            return WordLookupOutcome.Success(info)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // اگر سرور در دسترس نبود، از کلید مستقیم یا واژه‌نامه داخلی استفاده می‌شود
+            }
+        }
+
+        val cleanKey = apiKey
+            .substringAfter("GEMINI_API_KEY=", apiKey)
+            .replace("\"", "")
+            .replace("'", "")
+            .replace("\u0060", "")
+            .replace(Regex("\\s+"), "")
+        val hasValidKey = cleanKey.isNotBlank() && cleanKey != "YOUR_GEMINI_API_KEY"
+
+        if (hasValidKey) {
+            val prompt = """
+                Explain the word "$cleanWord" (${if (isSpanish) "Spanish word" else "Persian word in bilingual text"}) for a Persian-speaking user.
+                Context sentence: "${sentence.take(300)}"
+                Return strict JSON:
+                {"word":"$cleanWord","partOfSpeech":"<Persian grammatical role>","meaningPersian":"<clear Persian meaning>","spanishEquivalent":"<Spanish base form or equivalent>","contextNote":"<1 short Persian sentence about its meaning in this context>"}
+            """.trimIndent()
+
+            for (model in modelOrder) {
+                val bodyJson = JSONObject().apply {
+                    put("contents", JSONArray().put(JSONObject().apply {
+                        put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                    }))
+                    put("generationConfig", JSONObject().apply {
+                        put("responseMimeType", "application/json")
+                        if (model == "gemini-2.5-flash") {
+                            put("temperature", 0.0)
+                            put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                        } else if (model == "gemini-4-hydrogen") {
+                            put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+                        } else {
+                            put("temperature", 0.0)
+                        }
+                    })
+                }
+                val request = Request.Builder()
+                    .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$cleanKey")
+                    .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+                    .build()
+                try {
+                    client.newCall(request).execute().use { response ->
+                        if (!response.isSuccessful) return@use
+                        val raw = response.body?.string() ?: ""
+                        val rawText = JSONObject(raw).getJSONArray("candidates")
+                            .getJSONObject(0)
+                            .getJSONObject("content")
+                            .getJSONArray("parts")
+                            .getJSONObject(0)
+                            .getString("text")
+                        val startIdx = rawText.indexOf('{')
+                        val endIdx = rawText.lastIndexOf('}')
+                        val jsonBody = if (startIdx >= 0 && endIdx >= startIdx) {
+                            rawText.substring(startIdx, endIdx + 1)
+                        } else {
+                            rawText
+                        }
+                        val parsed = JSONObject(jsonBody)
+                        val meaning = parsed.optString("meaningPersian", "").trim()
+                        if (meaning.isNotEmpty()) {
+                            val info = WordMeaningInfo(
+                                word = parsed.optString("word", cleanWord),
+                                partOfSpeech = parsed.optString("partOfSpeech", "واژه"),
+                                meaningPersian = meaning,
+                                spanishEquivalent = parsed.optString("spanishEquivalent", if (isSpanish) cleanWord else ""),
+                                contextNote = parsed.optString("contextNote", "")
+                            )
+                            wordCache[cacheKey] = info
+                            return WordLookupOutcome.Success(info)
+                        }
+                    }
+                } catch (_: Exception) {
+                    // امتحان مدل بعدی
+                }
+            }
+        }
+
+        offlineGlossaryLookup(cleanWord)?.let {
+            wordCache[cacheKey] = it
+            return WordLookupOutcome.Success(it)
+        }
+
+        return WordLookupOutcome.Error("اتصال به سرور ترجمه برقرار نشد. اینترنت یا آدرس سرور را بررسی کنید.")
+    }
+
+    private fun offlineGlossaryLookup(word: String): WordMeaningInfo? {
+        return when (word.lowercase()) {
+            "buenas" -> WordMeaningInfo(word, "صفت", "خوب، خوش (در «Buenas tardes» یعنی عصر بخیر)", "buenas", "در عبارات سلام و احوال‌پرسی به کار می‌رود.")
+            "tardes" -> WordMeaningInfo(word, "اسم جمع", "عصر، بعدازظهر", "tardes", "در ترکیب «Buenas tardes» یعنی عصر بخیر.")
+            "café", "cafe" -> WordMeaningInfo(word, "اسم مذکر", "قهوه", "café", "در «café con leche» به معنی قهوه با شیر است.")
+            "leche" -> WordMeaningInfo(word, "اسم مؤنث", "شیر", "leche", "در اسپانیایی به صورت «la leche» می‌آید.")
+            "viajar" -> WordMeaningInfo(word, "فعل (مصدر)", "سفر کردن", "viajar", "مصدر فعل برای سفر کردن.")
+            "subtítulos" -> WordMeaningInfo(word, "اسم جمع", "زیرنویس‌ها", "subtítulos", "مفرد آن «subtítulo» است.")
+            "aprender" -> WordMeaningInfo(word, "فعل (مصدر)", "یاد گرفتن، آموختن", "aprender", "مصدر پرکاربرد به معنی یادگیری.")
+            "idiomas" -> WordMeaningInfo(word, "اسم جمع", "زبان‌ها", "idiomas", "اسم «el idioma» در اسپانیایی مذکر است.")
+            "قهوه" -> WordMeaningInfo(word, "اسم", "نوشیدنی قهوه", "café", "معادل اسپانیایی: café")
+            "شیر" -> WordMeaningInfo(word, "اسم", "شیر خوراکی", "leche", "معادل اسپانیایی: leche")
+            "سفر" -> WordMeaningInfo(word, "اسم / مصدر", "مسافرت، سفر کردن", "viajar", "معادل اسپانیایی: viajar / viaje")
+            "زیرنویس" -> WordMeaningInfo(word, "اسم", "زیرنویس ویدیو", "subtítulos", "معادل اسپانیایی: subtítulos")
+            else -> null
         }
     }
 }

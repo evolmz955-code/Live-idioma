@@ -50,18 +50,25 @@
 
             <ImageButton
                 android:id="@+id/btn_minimize"
-                android:layout_width="34dp"
-                android:layout_height="34dp"
-                android:background="@android:color/transparent"
-                android:src="@android:drawable/arrow_down_float"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:layout_marginEnd="4dp"
+                android:background="@drawable/overlay_icon_btn_bg"
+                android:contentDescription="تبدیل به حباب"
+                android:padding="7dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_simple_minimize"
                 android:tint="#CBD5E1" />
 
             <ImageButton
                 android:id="@+id/btn_close"
-                android:layout_width="34dp"
-                android:layout_height="34dp"
-                android:background="@android:color/transparent"
-                android:src="@android:drawable/ic_menu_close_clear_cancel"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:background="@drawable/overlay_icon_btn_bg"
+                android:contentDescription="بستن"
+                android:padding="7dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_simple_close"
                 android:tint="#F87171" />
         </LinearLayout>
 
@@ -106,17 +113,18 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="10dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
             <ImageView
                 android:id="@+id/resize_handle"
-                android:layout_width="28dp"
-                android:layout_height="28dp"
+                android:layout_width="30dp"
+                android:layout_height="30dp"
                 android:contentDescription="تغییر اندازه پنجره"
-                android:padding="4dp"
-                android:src="@android:drawable/ic_menu_crop"
+                android:padding="7dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_simple_resize"
                 android:tint="#94A3B8" />
 
             <View
@@ -126,38 +134,50 @@
 
             <ImageButton
                 android:id="@+id/btn_pause_translate"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
-                android:background="@android:color/transparent"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/overlay_icon_btn_bg"
                 android:contentDescription="توقف یا ادامه ترجمه"
-                android:src="@android:drawable/ic_media_pause"
+                android:padding="9dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_simple_pause"
                 android:tint="#FBBF24" />
 
             <ImageButton
                 android:id="@+id/btn_speak_es"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
-                android:background="@android:color/transparent"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/overlay_icon_btn_bg"
                 android:contentDescription="خواندن اسپانیایی"
-                android:src="@android:drawable/ic_lock_silent_mode_off"
+                android:padding="9dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_simple_volume"
                 android:tint="#38BDF8" />
 
             <ImageButton
                 android:id="@+id/btn_copy"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
-                android:background="@android:color/transparent"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/overlay_icon_btn_bg"
                 android:contentDescription="کپی متن"
-                android:src="@android:drawable/ic_menu_edit"
+                android:padding="9dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_simple_copy"
                 android:tint="#E2E8F0" />
 
             <ImageButton
                 android:id="@+id/btn_save"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
-                android:background="@android:color/transparent"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/overlay_icon_btn_bg"
                 android:contentDescription="ذخیره در برنامه"
-                android:src="@android:drawable/ic_menu_save"
+                android:padding="9dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_simple_bookmark"
                 android:tint="#34D399" />
         </LinearLayout>
     </LinearLayout>

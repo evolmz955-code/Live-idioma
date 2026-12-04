@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'node:fs';
@@ -39,10 +39,11 @@ async function startServer() {
 
   app.post('/api/transcribe-translate', async (req, res) => {
     try {
-      const { audioBase64, mimeType, sourceHint } = req.body as {
+      const { audioBase64, mimeType, sourceHint, previousSpanish } = req.body as {
         audioBase64?: string;
         mimeType?: string;
         sourceHint?: string;
+        previousSpanish?: string;
       };
 
       if (!audioBase64 || typeof audioBase64 !== 'string') {
@@ -95,11 +96,19 @@ async function startServer() {
         required: ['detectedLanguage', 'segments'],
       };
 
+      const cleanPrevious =
+        typeof previousSpanish === 'string' ? previousSpanish.trim().slice(-240) : '';
+
       const bilingualPrompt = [
-        'Listen carefully to the spoken audio in this video/audio clip (it may be in any language: English, Persian, Arabic, French, Japanese, German, Turkish, Spanish, Korean, etc.).',
-        '1. Detect the primary spoken language and write its name in Persian (for example: "انگلیسی", "ژاپنی", "فرانسوی", "عربی", "اسپانیایی").',
-        '2. Split the speech into natural, concise subtitle segments with sequential timestamps (MM:SS).',
-        '3. For EVERY segment, transcribe/translate the spoken meaning into natural, accurate Spanish ("spanish") AND translate it accurately into fluent Persian ("persian").',
+        'Listen carefully to the spoken audio in this video/audio clip (any language: English, Persian, Arabic, French, Japanese, German, Turkish, Spanish, Korean, etc.).',
+        'CRITICAL ANTI-HALLUCINATION RULE: Only transcribe and translate ACTUAL clearly audible human speech you hear in this audio.',
+        'If the clip contains only silence, quiet static, music without lyrics, sound effects, or unintelligible noise, return detectedLanguage as "بدون گفتار" and segments as []. NEVER invent, guess, or add greetings.',
+        '1. Detect the primary spoken language in Persian (e.g. "انگلیسی", "ژاپنی", "فرانسوی", "عربی", "اسپانیایی") or "بدون گفتار".',
+        '2. Split clear speech into concise subtitle segments with sequential MM:SS timestamps.',
+        '3. For each spoken segment, output natural Spanish ("spanish") and fluent Persian ("persian").',
+        cleanPrevious
+          ? `Continuity hint (previous line already shown — do NOT repeat it, only translate NEW speech): "${cleanPrevious}"`
+          : '',
         sourceHint ? `Context hint: ${sourceHint}` : '',
       ]
         .filter(Boolean)
@@ -126,9 +135,12 @@ async function startServer() {
             },
             config: {
               systemInstruction:
-                'You are a real-time bilingual subtitle engine for an Android floating translator overlay. Always output valid JSON matching the schema. Every spoken phrase must be rendered in both natural Spanish and fluent Persian.',
+                'You are a strict, low-latency real-time bilingual subtitle engine. Output valid JSON matching the schema. Only output speech that is clearly heard in the audio; return segments: [] whenever there is no audible human speech.',
               responseMimeType: 'application/json',
               responseSchema: segmentSchema,
+              ...(model === 'gemini-4-hydrogen'
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : { temperature: 0 }),
             },
           });
           rawText = (response.text ?? '{}').trim();
@@ -151,17 +163,22 @@ async function startServer() {
         segments?: Array<{ timestamp?: string; spanish?: string; persian?: string }>;
       };
 
-      const segments = (parsed.segments ?? [])
-        .map((seg, index) => ({
-          id: `seg-${Date.now()}-${index}`,
-          timestamp: seg.timestamp || `00:${String(index * 4).padStart(2, '0')}`,
-          spanish: (seg.spanish || '').trim(),
-          persian: (seg.persian || '').trim(),
-        }))
-        .filter((seg) => seg.spanish || seg.persian);
+      const detectedLang = (parsed.detectedLanguage || 'نامشخص').trim();
+      const isNoSpeech = detectedLang.includes('بدون گفتار');
+
+      const segments = isNoSpeech
+        ? []
+        : (parsed.segments ?? [])
+            .map((seg, index) => ({
+              id: `seg-${Date.now()}-${index}`,
+              timestamp: seg.timestamp || `00:${String(index * 4).padStart(2, '0')}`,
+              spanish: (seg.spanish || '').trim(),
+              persian: (seg.persian || '').trim(),
+            }))
+            .filter((seg) => seg.spanish && seg.persian);
 
       res.json({
-        detectedLanguage: parsed.detectedLanguage || 'نامشخص',
+        detectedLanguage: segments.length === 0 ? 'بدون گفتار' : detectedLang,
         segments,
       });
     } catch (err: unknown) {
@@ -266,6 +283,106 @@ async function startServer() {
       const message = err instanceof Error ? err.message : 'خطا در تبدیل متن به گفتار';
       console.error('[/api/tts]', message);
       res.status(502).json({ error: 'دریافت صدای اسپانیایی انجام نشد. لطفاً دوباره امتحان کنید.' });
+    }
+  });
+
+  app.post('/api/word-meaning', async (req, res) => {
+    try {
+      const { word, sentence, isSpanish } = req.body as {
+        word?: string;
+        sentence?: string;
+        isSpanish?: boolean;
+      };
+
+      const cleanWord = typeof word === 'string' ? word.trim().slice(0, 80) : '';
+      if (!cleanWord) {
+        res.status(400).json({ error: 'کلمه‌ای برای ترجمه انتخاب نشده است.' });
+        return;
+      }
+
+      const cleanSentence = typeof sentence === 'string' ? sentence.trim().slice(0, 400) : '';
+      const ai = getGeminiClient();
+
+      const wordSchema = {
+        type: Type.OBJECT,
+        properties: {
+          word: { type: Type.STRING, description: 'The target word.' },
+          partOfSpeech: { type: Type.STRING, description: 'Part of speech in Persian.' },
+          meaningPersian: { type: Type.STRING, description: 'Clear Persian meaning(s) of the word.' },
+          spanishEquivalent: { type: Type.STRING, description: 'Spanish base form or equivalent word.' },
+          contextNote: { type: Type.STRING, description: 'Brief 1-sentence explanation in Persian within the given context.' },
+        },
+        required: ['word', 'partOfSpeech', 'meaningPersian', 'spanishEquivalent', 'contextNote'],
+      };
+
+      const prompt = [
+        `Explain the word "${cleanWord}" (${isSpanish === false ? 'Persian word in a bilingual Spanish-Persian transcript' : 'Spanish word'}) for a Persian-speaking learner.`,
+        cleanSentence ? `Context sentence: "${cleanSentence}"` : '',
+        'Return concise, accurate Persian explanations:',
+        '- partOfSpeech: grammatical role in Persian (e.g., اسم مذکر، فعل، صفت).',
+        '- meaningPersian: direct Persian translation and primary meaning(s).',
+        '- spanishEquivalent: the Spanish lemma/word itself (for pronunciation).',
+        '- contextNote: one short, helpful Persian note explaining how it is used in this sentence.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      let rawText = '';
+      const fastModels = ['gemini-2.5-flash', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'] as const;
+      let lastErr: unknown;
+
+      for (const model of fastModels) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              systemInstruction: 'You are a concise, accurate bilingual Spanish-Persian dictionary assistant. Always output valid JSON.',
+              responseMimeType: 'application/json',
+              responseSchema: wordSchema,
+              ...(model === 'gemini-4-hydrogen'
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : model === 'gemini-2.5-flash'
+                ? { temperature: 0, thinkingConfig: { thinkingBudget: 0 } }
+                : { temperature: 0 }),
+            },
+          });
+          rawText = (response.text ?? '{}').trim();
+          if (rawText) break;
+        } catch (modelErr) {
+          lastErr = modelErr;
+        }
+      }
+
+      if (!rawText && lastErr) {
+        throw lastErr;
+      }
+
+      const parsed = JSON.parse(rawText || '{}') as {
+        word?: string;
+        partOfSpeech?: string;
+        meaningPersian?: string;
+        spanishEquivalent?: string;
+        contextNote?: string;
+      };
+
+      res.json({
+        word: (parsed.word || cleanWord).trim(),
+        partOfSpeech: (parsed.partOfSpeech || 'واژه').trim(),
+        meaningPersian: (parsed.meaningPersian || 'معنی یافت نشد').trim(),
+        spanishEquivalent: (parsed.spanishEquivalent || (isSpanish !== false ? cleanWord : '')).trim(),
+        contextNote: (parsed.contextNote || '').trim(),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'خطا در دریافت معنی کلمه';
+      console.error('[/api/word-meaning]', message);
+      if (message.includes('API_KEY_INVALID') || message.includes('API key') || message.includes('not configured')) {
+        res.status(401).json({
+          error: 'کلید GEMINI_API_KEY در تنظیمات سرور معتبر نیست یا تنظیم نشده است.',
+        });
+        return;
+      }
+      res.status(500).json({ error: 'دریافت معنی کلمه با خطا مواجه شد.' });
     }
   });
 

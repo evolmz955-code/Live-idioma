@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Copy, Download, Search, Trash2, Volume2 } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { BookOpen, Copy, Download, Search, Trash2, Volume2, X } from 'lucide-react';
 import type { SavedTranscript, SourcePlatform } from '../types/translator';
 import { copyTextToClipboard } from '../utils/clipboardUtils';
 import {
@@ -7,6 +7,12 @@ import {
   filterSavedTranscripts,
   formatSegmentsForClipboard,
 } from '../utils/transcriptUtils';
+import {
+  buildWordLookupCacheKey,
+  lookupOfflineWordMeaning,
+  tokenizeClickableText,
+  type WordMeaningResult,
+} from '../utils/wordLookupUtils';
 
 interface SavedArchiveViewProps {
   items: SavedTranscript[];
@@ -39,6 +45,16 @@ export const SavedArchiveView: React.FC<SavedArchiveViewProps> = ({
 }) => {
   const [query, setQuery] = useState('');
   const [sourceFilter, setSourceFilter] = useState<SourcePlatform | 'All'>('All');
+  const [selectedWordInfo, setSelectedWordInfo] = useState<{
+    word: string;
+    sentence: string;
+    isSpanish: boolean;
+    loading: boolean;
+    error: string | null;
+    result: WordMeaningResult | null;
+  } | null>(null);
+
+  const wordCacheRef = useRef<Map<string, WordMeaningResult>>(new Map());
 
   const filteredItems = useMemo(
     () => filterSavedTranscripts(items, query, sourceFilter),
@@ -62,13 +78,143 @@ export const SavedArchiveView: React.FC<SavedArchiveViewProps> = ({
     onCopyNotification(ok ? `متن «${item.title}» کپی شد` : 'دسترسی به کلیپ‌بورد مسدود شد');
   };
 
+  const handleWordClick = async (word: string, sentence: string, isSpanish: boolean) => {
+    const cleanWord = word.trim();
+    if (!cleanWord) return;
+
+    const cacheKey = buildWordLookupCacheKey(cleanWord, isSpanish, sentence);
+    const cached = wordCacheRef.current.get(cacheKey);
+    if (cached) {
+      setSelectedWordInfo({
+        word: cleanWord,
+        sentence,
+        isSpanish,
+        loading: false,
+        error: null,
+        result: cached,
+      });
+      return;
+    }
+
+    setSelectedWordInfo({
+      word: cleanWord,
+      sentence,
+      isSpanish,
+      loading: true,
+      error: null,
+      result: null,
+    });
+
+    try {
+      const response = await fetch('/api/word-meaning', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ word: cleanWord, sentence, isSpanish }),
+      });
+
+      const data = (await response.json()) as Partial<WordMeaningResult> & { error?: string };
+      if (response.ok && data.meaningPersian) {
+        const result: WordMeaningResult = {
+          word: data.word || cleanWord,
+          partOfSpeech: data.partOfSpeech || 'واژه',
+          meaningPersian: data.meaningPersian,
+          spanishEquivalent: data.spanishEquivalent || (isSpanish ? cleanWord : undefined),
+          contextNote: data.contextNote || '',
+          source: 'ai',
+        };
+        wordCacheRef.current.set(cacheKey, result);
+        setSelectedWordInfo({
+          word: cleanWord,
+          sentence,
+          isSpanish,
+          loading: false,
+          error: null,
+          result,
+        });
+        return;
+      }
+
+      const offlineFallback = lookupOfflineWordMeaning(cleanWord);
+      if (offlineFallback) {
+        wordCacheRef.current.set(cacheKey, offlineFallback);
+        setSelectedWordInfo({
+          word: cleanWord,
+          sentence,
+          isSpanish,
+          loading: false,
+          error: null,
+          result: offlineFallback,
+        });
+        return;
+      }
+
+      setSelectedWordInfo({
+        word: cleanWord,
+        sentence,
+        isSpanish,
+        loading: false,
+        error: data.error || 'امکان دریافت معنی این کلمه در حال حاضر وجود ندارد.',
+        result: null,
+      });
+    } catch {
+      const offlineFallback = lookupOfflineWordMeaning(cleanWord);
+      if (offlineFallback) {
+        wordCacheRef.current.set(cacheKey, offlineFallback);
+        setSelectedWordInfo({
+          word: cleanWord,
+          sentence,
+          isSpanish,
+          loading: false,
+          error: null,
+          result: offlineFallback,
+        });
+        return;
+      }
+      setSelectedWordInfo({
+        word: cleanWord,
+        sentence,
+        isSpanish,
+        loading: false,
+        error: 'ارتباط با سرور برای دریافت معنی کلمه برقرار نشد.',
+        result: null,
+      });
+    }
+  };
+
+  const renderClickableLine = (text: string, isSpanish: boolean, activeWord?: string) => {
+    const tokens = tokenizeClickableText(text);
+    return tokens.map((tok, idx) => {
+      if (!tok.isWord) {
+        return <React.Fragment key={idx}>{tok.text}</React.Fragment>;
+      }
+      const isSelected =
+        activeWord && tok.cleanWord.toLowerCase() === activeWord.toLowerCase();
+      return (
+        <button
+          key={idx}
+          type="button"
+          onClick={() => handleWordClick(tok.cleanWord, text, isSpanish)}
+          className={`inline rounded px-0.5 transition-colors hover:bg-sky-500/20 hover:text-sky-200 focus:outline-none ${
+            isSelected ? 'bg-sky-500/30 text-sky-200 underline decoration-sky-400 underline-offset-4' : ''
+          }`}
+        >
+          {tok.text}
+        </button>
+      );
+    });
+  };
+
+  const speakWordTarget =
+    selectedWordInfo?.result?.spanishEquivalent ||
+    (selectedWordInfo?.isSpanish ? selectedWordInfo.word : '');
+
   return (
     <section className="mx-auto max-w-5xl px-4 py-6 pb-24 sm:px-6 lg:py-8 lg:pb-12">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-50">آرشیو متن‌های ذخیره‌شده</h1>
           <p className="mt-1 text-sm text-slate-300">
-            تمام زیرنویس‌های اسپانیایی و ترجمه‌های فارسی ذخیره‌شده در حافظه برنامه نگه‌داری می‌شوند.
+            تمام زیرنویس‌های اسپانیایی و ترجمه‌های فارسی ذخیره‌شده در حافظه برنامه نگه‌داری می‌شوند. روی هر کلمه کلیک کنید تا معنی و تلفظ آن را ببینید.
           </p>
         </div>
 
@@ -99,6 +245,82 @@ export const SavedArchiveView: React.FC<SavedArchiveViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Word Meaning Card */}
+      {selectedWordInfo && (
+        <div
+          data-testid="word-meaning-card"
+          role="region"
+          aria-live="polite"
+          className="mt-5 rounded-2xl border border-sky-400/35 bg-[#111927] p-4 shadow-xl"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <BookOpen className="h-4 w-4 text-sky-400" aria-hidden="true" />
+              <span className="text-base font-bold text-slate-50">{selectedWordInfo.word}</span>
+              {selectedWordInfo.result?.partOfSpeech && (
+                <span className="rounded-lg bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-300">
+                  {selectedWordInfo.result.partOfSpeech}
+                </span>
+              )}
+              {selectedWordInfo.result?.source === 'offline' && (
+                <span className="rounded-lg bg-white/5 px-2 py-0.5 text-[10px] text-slate-400">
+                  واژه‌نامه داخلی
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {speakWordTarget && (
+                <button
+                  type="button"
+                  onClick={() => onSpeak(speakWordTarget, `word-${speakWordTarget}`)}
+                  className={`flex min-h-[34px] items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
+                    ttsActiveKey === `word-${speakWordTarget}`
+                      ? 'bg-sky-500 text-slate-950'
+                      : 'bg-sky-500/15 text-sky-300 hover:bg-sky-500/25'
+                  }`}
+                >
+                  <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{ttsLoadingKey === `word-${speakWordTarget}` ? '...' : 'تلفظ ES'}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setSelectedWordInfo(null)}
+                aria-label="بستن معنی کلمه"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-slate-100"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          {selectedWordInfo.loading ? (
+            <p className="mt-2.5 text-sm text-sky-300">در حال بررسی معنی کلمه...</p>
+          ) : selectedWordInfo.error ? (
+            <p className="mt-2.5 text-sm text-rose-300">{selectedWordInfo.error}</p>
+          ) : selectedWordInfo.result ? (
+            <div className="mt-2.5 space-y-1.5">
+              <p className="text-sm font-semibold text-sky-200">
+                معنی: <span className="text-slate-100">{selectedWordInfo.result.meaningPersian}</span>
+              </p>
+              {selectedWordInfo.result.spanishEquivalent && !selectedWordInfo.isSpanish && (
+                <p className="text-xs text-slate-300">
+                  معادل اسپانیایی:{' '}
+                  <span dir="ltr" className="font-latin font-semibold text-sky-300">
+                    {selectedWordInfo.result.spanishEquivalent}
+                  </span>
+                </p>
+              )}
+              {selectedWordInfo.result.contextNote && (
+                <p className="text-xs leading-6 text-slate-300">{selectedWordInfo.result.contextNote}</p>
+              )}
+            </div>
+          ) : null}
+        </div>
+      )}
 
       {/* Search & Filter Toolbar */}
       <div className="mt-6 flex flex-col gap-3 rounded-2xl border border-white/10 bg-[#131924] p-4 sm:flex-row sm:items-center sm:justify-between">
@@ -206,11 +428,11 @@ export const SavedArchiveView: React.FC<SavedArchiveViewProps> = ({
                 <div className="mt-4 space-y-3">
                   {item.segments.map((seg) => (
                     <div key={seg.id} className="rounded-xl border border-white/5 bg-[#090B10]/70 p-3.5">
-                      <p dir="ltr" className="font-latin text-left text-sm font-medium text-slate-100 select-text cursor-text">
-                        {seg.spanish}
+                      <p dir="ltr" className="font-latin text-left text-sm leading-7 font-medium text-slate-100">
+                        {renderClickableLine(seg.spanish, true, selectedWordInfo?.word)}
                       </p>
-                      <p dir="rtl" className="mt-1.5 text-right text-sm leading-relaxed text-sky-200 select-text cursor-text">
-                        {seg.persian}
+                      <p dir="rtl" className="mt-1.5 text-right text-sm leading-7 text-sky-200">
+                        {renderClickableLine(seg.persian, false, selectedWordInfo?.word)}
                       </p>
                     </div>
                   ))}
