@@ -16,6 +16,7 @@ test('hexToRgba converts hex colors and clamps opacity bounds cleanly', () => {
 test('isLightColor detects light vs dark window backgrounds for contrast', () => {
   assert.equal(isLightColor('#090B10'), false);
   assert.equal(isLightColor('#062019'), false);
+  assert.equal(isLightColor('#4C1D95'), false);
   assert.equal(isLightColor('#F1F5F9'), true);
   assert.equal(isLightColor('#FEF3C7'), true);
 });

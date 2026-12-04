@@ -19,6 +19,7 @@ export const OVERLAY_COLOR_PRESETS: Array<{ name: string; hex: string }> = [
   { name: 'سرمه‌ای شب', hex: '#0F172A' },
   { name: 'زغالی', hex: '#18181B' },
   { name: 'زمردی تیره', hex: '#062019' },
+  { name: 'بنفش', hex: '#4C1D95' },
   { name: 'شرابی تیره', hex: '#240B14' },
   { name: 'روشن مات', hex: '#F1F5F9' },
 ];

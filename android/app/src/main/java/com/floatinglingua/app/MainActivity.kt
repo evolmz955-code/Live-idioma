@@ -236,6 +236,7 @@ class MainActivity : AppCompatActivity() {
             R.id.btn_color_slate to "#0F172A",
             R.id.btn_color_indigo to "#1E1B4B",
             R.id.btn_color_emerald to "#14261C",
+            R.id.btn_color_purple to "#4C1D95",
             R.id.btn_color_plum to "#2A1525"
         )
         fun refreshColorHighlights(selectedHex: String) {
@@ -263,19 +264,42 @@ class MainActivity : AppCompatActivity() {
         }
 
         val sizePresets = listOf(
-            Triple(R.id.btn_size_small, 270, 120),
+            Triple(R.id.btn_size_small, 260, 120),
             Triple(R.id.btn_size_medium, 320, 155),
-            Triple(R.id.btn_size_large, 365, 210)
+            Triple(R.id.btn_size_large, 375, 215)
         )
+        val seekWidth = findViewById<SeekBar>(R.id.seek_window_width)
+        val tvWidthValue = findViewById<TextView>(R.id.tv_width_value)
         fun refreshSizeHighlights(selectedWidthDp: Int) {
             sizePresets.forEach { (viewId, wDp, _) ->
                 val btn = findViewById<Button>(viewId)
-                val active = wDp == selectedWidthDp
+                val active = kotlin.math.abs(wDp - selectedWidthDp) <= 10
                 btn.setBackgroundColor(Color.parseColor(if (active) "#38BDF8" else "#1E293B"))
                 btn.setTextColor(Color.parseColor(if (active) "#090B10" else "#F8FAFC"))
             }
+            tvWidthValue.text = "${selectedWidthDp}dp"
+            seekWidth.progress = (selectedWidthDp - 248).coerceIn(0, 162)
         }
-        refreshSizeHighlights(prefs.getInt("windowWidthDp", 320))
+        seekWidth.max = 162
+        refreshSizeHighlights(prefs.getInt("windowWidthDp", 320).coerceIn(248, 410))
+        seekWidth.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val widthDp = (progress + 248).coerceIn(248, 410)
+                tvWidthValue.text = "${widthDp}dp"
+                if (fromUser) {
+                    prefs.edit().putInt("windowWidthDp", widthDp).apply()
+                    sizePresets.forEach { (viewId, wDp, _) ->
+                        val btn = findViewById<Button>(viewId)
+                        val active = kotlin.math.abs(wDp - widthDp) <= 10
+                        btn.setBackgroundColor(Color.parseColor(if (active) "#38BDF8" else "#1E293B"))
+                        btn.setTextColor(Color.parseColor(if (active) "#090B10" else "#F8FAFC"))
+                    }
+                    notifyServicePrefsChanged()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
         sizePresets.forEach { (viewId, wDp, hDp) ->
             findViewById<Button>(viewId).setOnClickListener {
                 prefs.edit().putInt("windowWidthDp", wDp).putInt("captionHeightDp", hDp).apply()
@@ -759,7 +783,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     withContext(Dispatchers.Main) {
-                        if (dialog.isShowing) {
+                        if (!isFinishing && !isDestroyed && dialog.isShowing) {
                             messageView.text = lines
                             dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.visibility =
                                 if (speakTarget.isNotBlank()) View.VISIBLE else View.GONE
@@ -768,7 +792,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 is WordLookupOutcome.Error -> {
                     withContext(Dispatchers.Main) {
-                        if (dialog.isShowing) {
+                        if (!isFinishing && !isDestroyed && dialog.isShowing) {
                             messageView.text = result.message
                         }
                     }

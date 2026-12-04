@@ -114,6 +114,8 @@ class FloatingTranslatorService : Service() {
     private var isTranslationPaused = false
     @Volatile
     private var activeAudioSourceMode = "playback"
+    @Volatile
+    private var lastContextLine = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -201,6 +203,13 @@ class FloatingTranslatorService : Service() {
         }
 
         if (hasProjectionToken && resultData != null) {
+            mediaProjection?.let { oldProj ->
+                try {
+                    oldProj.unregisterCallback(projectionCallback)
+                    oldProj.stop()
+                } catch (_: Exception) {
+                }
+            }
             val projectionManager =
                 getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val projection = projectionManager.getMediaProjection(resultCode, resultData)
@@ -237,8 +246,8 @@ class FloatingTranslatorService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = 36
+            gravity = Gravity.TOP or Gravity.LEFT
+            x = 24
             y = 220
         }
 
@@ -281,6 +290,10 @@ class FloatingTranslatorService : Service() {
             toggleTranslationPause()
         }
 
+        overlayView.findViewById<ImageButton>(R.id.btn_clear_text).setOnClickListener {
+            clearCaptions()
+        }
+
         overlayView.findViewById<ImageButton>(R.id.btn_copy).setOnClickListener {
             copyCurrentTranscript()
         }
@@ -296,6 +309,18 @@ class FloatingTranslatorService : Service() {
         }
 
         windowManager.addView(overlayView, layoutParams)
+    }
+
+    private fun clearCaptions() {
+        spanishHistory.clear()
+        persianHistory.clear()
+        latestSpanish = ""
+        latestPersian = ""
+        lastContextLine = ""
+        tvSpanish.text = ""
+        tvPersian.text = ""
+        tvDetectedLang.text = "متن پاک شد • در حال گوش دادن..."
+        Toast.makeText(this, "متن‌های پنجره پاک شد", Toast.LENGTH_SHORT).show()
     }
 
     private fun toggleTranslationPause() {
@@ -355,45 +380,56 @@ class FloatingTranslatorService : Service() {
         var initialTouchX = 0f
         var initialTouchY = 0f
 
-        resizeHandle.setOnTouchListener { _, event ->
+        resizeHandle.setOnTouchListener { view, event ->
             val density = resources.displayMetrics.density
-            val minW = (240 * density).toInt()
-            val maxW = (395 * density).toInt()
+            val screenWidthPx = resources.displayMetrics.widthPixels
+            val minW = (248 * density).toInt()
+            val maxW = (screenWidthPx - (20 * density).toInt()).coerceIn((320 * density).toInt(), (430 * density).toInt())
             val minH = (100 * density).toInt()
-            val maxH = (320 * density).toInt()
-            val isRtl = panelView.layoutDirection == View.LAYOUT_DIRECTION_RTL
+            val maxH = (340 * density).toInt()
 
-            when (event.action) {
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    initialWidthPx = panelView.width.coerceIn(minW, maxW)
-                    initialScrollHeightPx = captionScroll.height.coerceIn(minH, maxH)
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                    initialWidthPx = (if (panelView.width > 0) panelView.width else panelView.layoutParams.width).coerceIn(minW, maxW)
+                    initialScrollHeightPx = (if (captionScroll.height > 0) captionScroll.height else captionScroll.layoutParams.height).coerceIn(minH, maxH)
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val rawDx = (event.rawX - initialTouchX).toInt()
-                    val signedDx = if (isRtl) -rawDx else rawDx
+                    // با Gravity.TOP | Gravity.LEFT و نوار LTR، دستگیره همیشه گوشه پایین-راست است: کشیدن به راست عرض را زیاد می‌کند
+                    val dx = (event.rawX - initialTouchX).toInt()
                     val dy = (event.rawY - initialTouchY).toInt()
-                    val newW = (initialWidthPx + signedDx).coerceIn(minW, maxW)
+                    val newW = (initialWidthPx + dx).coerceIn(minW, maxW)
                     val newH = (initialScrollHeightPx + dy).coerceIn(minH, maxH)
 
                     val panelLp = panelView.layoutParams
                     panelLp.width = newW
                     panelView.layoutParams = panelLp
+                    panelView.requestLayout()
 
                     val scrollLp = captionScroll.layoutParams
                     scrollLp.height = newH
                     captionScroll.layoutParams = scrollLp
+                    captionScroll.requestLayout()
 
-                    layoutParams.width = WindowManager.LayoutParams.WRAP_CONTENT
+                    val maxAllowedX = (screenWidthPx - newW - (8 * density).toInt()).coerceAtLeast(0)
+                    if (layoutParams.x > maxAllowedX) {
+                        layoutParams.x = maxAllowedX
+                    }
+                    if (!isCollapsedToBubble) {
+                        layoutParams.width = newW
+                    }
                     layoutParams.height = WindowManager.LayoutParams.WRAP_CONTENT
+                    overlayView.requestLayout()
                     windowManager.updateViewLayout(overlayView, layoutParams)
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    val widthDp = (panelView.width / density).toInt().coerceIn(240, 395)
-                    val captionDp = (captionScroll.height / density).toInt().coerceIn(100, 320)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                    val widthDp = (panelView.layoutParams.width / density).toInt().coerceIn(248, 430)
+                    val captionDp = (captionScroll.layoutParams.height / density).toInt().coerceIn(100, 340)
                     getSharedPreferences("live_idioma_prefs", MODE_PRIVATE)
                         .edit()
                         .putInt("windowWidthDp", widthDp)
@@ -421,7 +457,7 @@ class FloatingTranslatorService : Service() {
         )
         val drawable = android.graphics.drawable.GradientDrawable().apply {
             setColor(tinted)
-            cornerRadius = 48f
+            cornerRadius = 16f * resources.displayMetrics.density
             setStroke(2, 0x33FFFFFF)
         }
         panelView.background = drawable
@@ -429,20 +465,32 @@ class FloatingTranslatorService : Service() {
 
     private fun applyWindowSize(widthDp: Int, captionHeightDp: Int) {
         val density = resources.displayMetrics.density
+        val maxDp = ((resources.displayMetrics.widthPixels / density) - 20f).toInt().coerceIn(320, 430)
+        val targetWidthPx = (widthDp.coerceIn(248, maxDp) * density).toInt()
         val panelLp = panelView.layoutParams
-        panelLp.width = (widthDp.coerceIn(240, 395) * density).toInt()
+        panelLp.width = targetWidthPx
         panelView.layoutParams = panelLp
+        panelView.requestLayout()
 
         val scrollLp = captionScroll.layoutParams
-        scrollLp.height = (captionHeightDp.coerceIn(100, 320) * density).toInt()
+        scrollLp.height = (captionHeightDp.coerceIn(100, 340) * density).toInt()
         captionScroll.layoutParams = scrollLp
+        captionScroll.requestLayout()
+
+        if (!isCollapsedToBubble) {
+            layoutParams.width = targetWidthPx
+        }
     }
 
     private fun toggleCollapse(collapse: Boolean) {
         isCollapsedToBubble = collapse
         bubbleView.visibility = if (collapse) View.VISIBLE else View.GONE
         panelView.visibility = if (collapse) View.GONE else View.VISIBLE
-        layoutParams.width = WindowManager.LayoutParams.WRAP_CONTENT
+        layoutParams.width = if (collapse) {
+            WindowManager.LayoutParams.WRAP_CONTENT
+        } else {
+            panelView.layoutParams.width.takeIf { it > 0 } ?: WindowManager.LayoutParams.WRAP_CONTENT
+        }
         layoutParams.height = WindowManager.LayoutParams.WRAP_CONTENT
         windowManager.updateViewLayout(overlayView, layoutParams)
     }
@@ -467,12 +515,12 @@ class FloatingTranslatorService : Service() {
             tvDetectedLang.text = initialLabel
         }
 
-        // Producer: ضبط پیوسته و موازی با ترجمه بدون قطع و وصل بین قطعات
+        // Producer: ضبط پیوسته و موازی با هم‌پوشانی ۳۵۰ میلی‌ثانیه‌ای برای جلوگیری از بریده شدن کلمات و کاهش شدید تاخیر
         producerJob = serviceScope.launch(Dispatchers.IO) {
             var digitalSilenceCount = 0
             val onChunk: (CapturedAudioChunk) -> Unit = { chunk ->
                 if (!isTranslationPaused) {
-                    val hasSpeechEnergy = chunk.rms >= 105.0 || chunk.peak >= 420
+                    val hasSpeechEnergy = chunk.isLikelySpeech && (chunk.rms >= 140.0 || chunk.peak >= 620)
                     if (chunk.isDigitalSilence && captureHelper.isMediaAudioPlaying()) {
                         digitalSilenceCount++
                         if (digitalSilenceCount >= 3) {
@@ -496,14 +544,16 @@ class FloatingTranslatorService : Service() {
 
             if (activeAudioSourceMode == "mic") {
                 captureHelper.streamMicCaptureChunks(
-                    chunkDurationMs = 2400L,
+                    chunkDurationMs = 1450L,
+                    overlapMs = 350L,
                     shouldContinue = { isActive && activeAudioSourceMode == "mic" },
                     isPaused = { isTranslationPaused },
                     onChunk = onChunk
                 )
             } else {
                 captureHelper.streamPlaybackCaptureChunks(
-                    chunkDurationMs = 2400L,
+                    chunkDurationMs = 1450L,
+                    overlapMs = 350L,
                     shouldContinue = { isActive && activeAudioSourceMode != "mic" },
                     isPaused = { isTranslationPaused },
                     onChunk = onChunk
@@ -512,22 +562,25 @@ class FloatingTranslatorService : Service() {
             audioChannel.close()
         }
 
-        // Consumer: ترجمه موازی جدیدترین قطعه صوتی بدون عقب افتادن از ویدیو
+        // Consumer: ترجمه موازی سریع‌ترین قطعه صوتی بدون عقب افتادن از ویدیو
         consumerJob = serviceScope.launch(Dispatchers.IO) {
-            var lastContextLine = ""
+            lastContextLine = ""
             for (chunk in audioChannel) {
                 if (!isActive) break
                 if (isTranslationPaused) continue
 
-                when (val outcome = geminiClient.transcribeAndTranslate(chunk.wavBytes, "audio/wav", lastContextLine)) {
+                when (val outcome = geminiClient.transcribeAndTranslate(chunk.wavBytes, "audio/wav", lastContextLine, preferLiveEndpoint = true)) {
                     is TranslationOutcome.Success -> {
                         val result = outcome.caption
                         val newEs = result.spanish.trim()
                         val newFa = result.persian.trim()
                         if (newEs.isNotBlank() && newFa.isNotBlank() && !isTranslationPaused) {
-                            val isDuplicate = spanishHistory.lastOrNull()?.equals(newEs, ignoreCase = true) == true
+                            val normNew = newEs.lowercase().replace(Regex("[^\\\\p{L}\\\\p{N}\\\\s]"), "").replace(Regex("\\\\s+"), " ").trim()
+                            val normLast = spanishHistory.lastOrNull()?.lowercase()?.replace(Regex("[^\\\\p{L}\\\\p{N}\\\\s]"), "")?.replace(Regex("\\\\s+"), " ")?.trim() ?: ""
+                            val isDuplicate = normNew.isEmpty() || normNew == normLast
                             if (!isDuplicate) {
-                                lastContextLine = newEs.lines().lastOrNull()?.take(140) ?: newEs.take(140)
+                                val anchor = result.heardText.ifBlank { newEs }
+                                lastContextLine = anchor.lines().lastOrNull()?.take(120) ?: anchor.take(120)
                                 withContext(Dispatchers.Main) {
                                     spanishHistory.add(newEs)
                                     persianHistory.add(newFa)
@@ -558,7 +611,7 @@ class FloatingTranslatorService : Service() {
                         withContext(Dispatchers.Main) {
                             tvDetectedLang.text = outcome.message
                         }
-                        delay(400L)
+                        delay(350L)
                     }
                 }
             }
@@ -923,6 +976,7 @@ class MainActivity : AppCompatActivity() {
             R.id.btn_color_slate to "#0F172A",
             R.id.btn_color_indigo to "#1E1B4B",
             R.id.btn_color_emerald to "#14261C",
+            R.id.btn_color_purple to "#4C1D95",
             R.id.btn_color_plum to "#2A1525"
         )
         fun refreshColorHighlights(selectedHex: String) {
@@ -950,19 +1004,42 @@ class MainActivity : AppCompatActivity() {
         }
 
         val sizePresets = listOf(
-            Triple(R.id.btn_size_small, 270, 120),
+            Triple(R.id.btn_size_small, 260, 120),
             Triple(R.id.btn_size_medium, 320, 155),
-            Triple(R.id.btn_size_large, 365, 210)
+            Triple(R.id.btn_size_large, 375, 215)
         )
+        val seekWidth = findViewById<SeekBar>(R.id.seek_window_width)
+        val tvWidthValue = findViewById<TextView>(R.id.tv_width_value)
         fun refreshSizeHighlights(selectedWidthDp: Int) {
             sizePresets.forEach { (viewId, wDp, _) ->
                 val btn = findViewById<Button>(viewId)
-                val active = wDp == selectedWidthDp
+                val active = kotlin.math.abs(wDp - selectedWidthDp) <= 10
                 btn.setBackgroundColor(Color.parseColor(if (active) "#38BDF8" else "#1E293B"))
                 btn.setTextColor(Color.parseColor(if (active) "#090B10" else "#F8FAFC"))
             }
+            tvWidthValue.text = "\${selectedWidthDp}dp"
+            seekWidth.progress = (selectedWidthDp - 248).coerceIn(0, 162)
         }
-        refreshSizeHighlights(prefs.getInt("windowWidthDp", 320))
+        seekWidth.max = 162
+        refreshSizeHighlights(prefs.getInt("windowWidthDp", 320).coerceIn(248, 410))
+        seekWidth.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val widthDp = (progress + 248).coerceIn(248, 410)
+                tvWidthValue.text = "\${widthDp}dp"
+                if (fromUser) {
+                    prefs.edit().putInt("windowWidthDp", widthDp).apply()
+                    sizePresets.forEach { (viewId, wDp, _) ->
+                        val btn = findViewById<Button>(viewId)
+                        val active = kotlin.math.abs(wDp - widthDp) <= 10
+                        btn.setBackgroundColor(Color.parseColor(if (active) "#38BDF8" else "#1E293B"))
+                        btn.setTextColor(Color.parseColor(if (active) "#090B10" else "#F8FAFC"))
+                    }
+                    notifyServicePrefsChanged()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
         sizePresets.forEach { (viewId, wDp, hDp) ->
             findViewById<Button>(viewId).setOnClickListener {
                 prefs.edit().putInt("windowWidthDp", wDp).putInt("captionHeightDp", hDp).apply()
@@ -1446,7 +1523,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     withContext(Dispatchers.Main) {
-                        if (dialog.isShowing) {
+                        if (!isFinishing && !isDestroyed && dialog.isShowing) {
                             messageView.text = lines
                             dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.visibility =
                                 if (speakTarget.isNotBlank()) View.VISIBLE else View.GONE
@@ -1455,7 +1532,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 is WordLookupOutcome.Error -> {
                     withContext(Dispatchers.Main) {
-                        if (dialog.isShowing) {
+                        if (!isFinishing && !isDestroyed && dialog.isShowing) {
                             messageView.text = result.message
                         }
                     }
@@ -1540,6 +1617,7 @@ data class CapturedAudioChunk(
     val rms: Double,
     val peak: Int,
     val isDigitalSilence: Boolean,
+    val isLikelySpeech: Boolean,
     val durationMs: Long
 )
 
@@ -1578,7 +1656,8 @@ class AudioCaptureHelper(
 
     @SuppressLint("MissingPermission")
     fun streamPlaybackCaptureChunks(
-        chunkDurationMs: Long = 2400L,
+        chunkDurationMs: Long = 1450L,
+        overlapMs: Long = 350L,
         shouldContinue: () -> Boolean,
         isPaused: () -> Boolean,
         onChunk: (CapturedAudioChunk) -> Unit
@@ -1632,6 +1711,8 @@ class AudioCaptureHelper(
         val activeRecorder = recorder ?: return
         val buffer = ByteArray(minBuf)
         val pcmStream = ByteArrayOutputStream()
+        val tailBytesTarget = (((captureRate * 2L * overlapMs) / 1000L).toInt() and -2).coerceAtLeast(0)
+        var overlapTail = ByteArray(0)
         var chunkStartMs = System.currentTimeMillis()
 
         try {
@@ -1640,6 +1721,7 @@ class AudioCaptureHelper(
                 val read = activeRecorder.read(buffer, 0, buffer.size)
                 if (isPaused()) {
                     pcmStream.reset()
+                    overlapTail = ByteArray(0)
                     chunkStartMs = System.currentTimeMillis()
                     continue
                 }
@@ -1648,11 +1730,17 @@ class AudioCaptureHelper(
                 }
                 val elapsed = System.currentTimeMillis() - chunkStartMs
                 if (elapsed >= chunkDurationMs) {
-                    val rawPcm = pcmStream.toByteArray()
+                    val freshPcm = pcmStream.toByteArray()
                     pcmStream.reset()
                     chunkStartMs = System.currentTimeMillis()
-                    if (rawPcm.isNotEmpty()) {
-                        onChunk(buildAnalyzedChunk(rawPcm, captureRate, elapsed))
+                    if (freshPcm.isNotEmpty()) {
+                        val combined = if (overlapTail.isNotEmpty()) overlapTail + freshPcm else freshPcm
+                        overlapTail = if (tailBytesTarget > 0 && freshPcm.size > tailBytesTarget) {
+                            freshPcm.copyOfRange(freshPcm.size - tailBytesTarget, freshPcm.size)
+                        } else {
+                            freshPcm
+                        }
+                        onChunk(buildAnalyzedChunk(combined, captureRate, elapsed))
                     }
                 }
             }
@@ -1668,7 +1756,8 @@ class AudioCaptureHelper(
 
     @SuppressLint("MissingPermission")
     fun streamMicCaptureChunks(
-        chunkDurationMs: Long = 2400L,
+        chunkDurationMs: Long = 1450L,
+        overlapMs: Long = 350L,
         shouldContinue: () -> Boolean,
         isPaused: () -> Boolean,
         onChunk: (CapturedAudioChunk) -> Unit
@@ -1680,7 +1769,7 @@ class AudioCaptureHelper(
         )
         val minBuf = if (rawMinBuf > 0) rawMinBuf else 4096
 
-        val recorder = try {
+        var recorder: AudioRecord? = try {
             AudioRecord(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 targetSampleRate,
@@ -1689,22 +1778,32 @@ class AudioCaptureHelper(
                 minBuf * 4
             )
         } catch (_: Exception) {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                targetSampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 4
-            )
+            null
+        }
+        if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder?.release()
+            recorder = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    targetSampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 4
+                )
+            } catch (_: Exception) {
+                null
+            }
         }
 
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
+        if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder?.release()
             return
         }
 
         val buffer = ByteArray(minBuf)
         val pcmStream = ByteArrayOutputStream()
+        val tailBytesTarget = (((targetSampleRate * 2L * overlapMs) / 1000L).toInt() and -2).coerceAtLeast(0)
+        var overlapTail = ByteArray(0)
         var chunkStartMs = System.currentTimeMillis()
 
         try {
@@ -1713,6 +1812,7 @@ class AudioCaptureHelper(
                 val read = recorder.read(buffer, 0, buffer.size)
                 if (isPaused()) {
                     pcmStream.reset()
+                    overlapTail = ByteArray(0)
                     chunkStartMs = System.currentTimeMillis()
                     continue
                 }
@@ -1721,11 +1821,17 @@ class AudioCaptureHelper(
                 }
                 val elapsed = System.currentTimeMillis() - chunkStartMs
                 if (elapsed >= chunkDurationMs) {
-                    val rawPcm = pcmStream.toByteArray()
+                    val freshPcm = pcmStream.toByteArray()
                     pcmStream.reset()
                     chunkStartMs = System.currentTimeMillis()
-                    if (rawPcm.isNotEmpty()) {
-                        onChunk(buildAnalyzedChunk(rawPcm, targetSampleRate, elapsed))
+                    if (freshPcm.isNotEmpty()) {
+                        val combined = if (overlapTail.isNotEmpty()) overlapTail + freshPcm else freshPcm
+                        overlapTail = if (tailBytesTarget > 0 && freshPcm.size > tailBytesTarget) {
+                            freshPcm.copyOfRange(freshPcm.size - tailBytesTarget, freshPcm.size)
+                        } else {
+                            freshPcm
+                        }
+                        onChunk(buildAnalyzedChunk(combined, targetSampleRate, elapsed))
                     }
                 }
             }
@@ -1807,49 +1913,100 @@ class AudioCaptureHelper(
 
     private fun buildAnalyzedChunk(rawPcm: ByteArray, captureRate: Int, durationMs: Long): CapturedAudioChunk {
         val (outPcm, outRate) = when (captureRate) {
-            48000 -> downsamplePcm16(rawPcm, 3) to 16000
-            44100 -> downsamplePcm16(rawPcm, 2) to 22050
+            48000 -> downsamplePcm16BoxFilter(rawPcm, 3) to 16000
+            44100 -> downsamplePcm16BoxFilter(rawPcm, 2) to 22050
             else -> rawPcm to captureRate
         }
         val sampleCount = outPcm.size / 2
+        val frameSamples = (outRate / 50).coerceAtLeast(160) // 20ms frame
         var sumSq = 0.0
         var peak = 0
+        var frameSumSq = 0.0
+        var frameCount = 0
+        var activeFrames = 0
+
         for (i in 0 until sampleCount) {
             val low = outPcm[i * 2].toInt() and 0xFF
             val high = outPcm[i * 2 + 1].toInt()
             val sample = (high shl 8) or low
             val mag = abs(sample)
             if (mag > peak) peak = mag
-            sumSq += sample.toDouble() * sample.toDouble()
+            val sq = sample.toDouble() * sample.toDouble()
+            sumSq += sq
+            frameSumSq += sq
+            frameCount++
+            if (frameCount >= frameSamples) {
+                val frameRms = sqrt(frameSumSq / frameCount)
+                if (frameRms >= 155.0) {
+                    activeFrames++
+                }
+                frameSumSq = 0.0
+                frameCount = 0
+            }
         }
+
         val rms = if (sampleCount > 0) sqrt(sumSq / sampleCount) else 0.0
+        val isLikelySpeech = activeFrames >= 3 && (rms >= 140.0 || peak >= 620)
+        // تقویت ملایم صدای کم‌حجم ویدیوها برای تشخیص دقیق‌تر بدون اعوجاج
+        val finalPcm = if (isLikelySpeech && peak in 450..11500) {
+            val gain = (17500f / peak.toFloat()).coerceIn(1.0f, 4.2f)
+            applyGainPcm16(outPcm, gain)
+        } else {
+            outPcm
+        }
+
         return CapturedAudioChunk(
-            wavBytes = wrapPcmAsWav(outPcm, outRate, 1, 16),
+            wavBytes = wrapPcmAsWav(finalPcm, outRate, 1, 16),
             rms = rms,
             peak = peak,
             isDigitalSilence = peak == 0,
+            isLikelySpeech = isLikelySpeech,
             durationMs = durationMs
         )
     }
 
-    private fun downsamplePcm16(pcm: ByteArray, factor: Int): ByteArray {
+    private fun downsamplePcm16BoxFilter(pcm: ByteArray, factor: Int): ByteArray {
         if (factor <= 1) return pcm
         val totalSamples = pcm.size / 2
-        val out = ByteArrayOutputStream((pcm.size / factor) + 2)
+        val out = ByteArrayOutputStream((pcm.size / factor) + 4)
         var i = 0
-        while (i < totalSamples) {
-            out.write(pcm[i * 2].toInt())
-            out.write(pcm[i * 2 + 1].toInt())
+        while (i + factor <= totalSamples) {
+            var sum = 0
+            for (k in 0 until factor) {
+                val idx = (i + k) * 2
+                val low = pcm[idx].toInt() and 0xFF
+                val high = pcm[idx + 1].toInt()
+                sum += (high shl 8) or low
+            }
+            val avg = (sum / factor).coerceIn(-32768, 32767)
+            out.write(avg and 0xFF)
+            out.write((avg shr 8) and 0xFF)
             i += factor
         }
         return out.toByteArray()
     }
 
+    private fun applyGainPcm16(pcm: ByteArray, gain: Float): ByteArray {
+        val sampleCount = pcm.size / 2
+        val out = ByteArray(sampleCount * 2)
+        for (i in 0 until sampleCount) {
+            val low = pcm[i * 2].toInt() and 0xFF
+            val high = pcm[i * 2 + 1].toInt()
+            val sample = (high shl 8) or low
+            val boosted = (sample * gain).toInt().coerceIn(-32000, 32000)
+            out[i * 2] = (boosted and 0xFF).toByte()
+            out[i * 2 + 1] = ((boosted shr 8) and 0xFF).toByte()
+        }
+        return out
+    }
+
     private fun wrapPcmAsWav(pcm: ByteArray, sampleRate: Int, channels: Int, bits: Int): ByteArray {
+        val evenSize = pcm.size and -2
+        val safePcm = if (evenSize == pcm.size) pcm else pcm.copyOfRange(0, evenSize)
         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
         val byteRate = sampleRate * channels * bits / 8
         header.put("RIFF".toByteArray())
-        header.putInt(36 + pcm.size)
+        header.putInt(36 + safePcm.size)
         header.put("WAVE".toByteArray())
         header.put("fmt ".toByteArray())
         header.putInt(16)
@@ -1860,8 +2017,8 @@ class AudioCaptureHelper(
         header.putShort((channels * bits / 8).toShort())
         header.putShort(bits.toShort())
         header.put("data".toByteArray())
-        header.putInt(pcm.size)
-        return header.array() + pcm
+        header.putInt(safePcm.size)
+        return header.array() + safePcm
     }
 }
 `,
@@ -1875,6 +2032,7 @@ class AudioCaptureHelper(
     content: `package com.floatinglingua.app
 
 import android.util.Base64
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -1887,7 +2045,8 @@ import java.util.concurrent.TimeUnit
 data class BilingualCaption(
     val detectedLanguage: String,
     val spanish: String,
-    val persian: String
+    val persian: String,
+    val heardText: String = ""
 )
 
 sealed class TranslationOutcome {
@@ -1916,13 +2075,13 @@ class GeminiTranslatorClient(
     private val wordCache = ConcurrentHashMap<String, WordMeaningInfo>()
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .build()
 
-    // gemini-2.5-flash پشتیبانی پایدار از صوت روی کلیدهای استاندارد Google AI Studio دارد
-    private val modelOrder = listOf("gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-4-hydrogen")
+    private val modelOrder = listOf("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.1-flash-lite")
 
     fun checkBackendHealth(rawUrl: String): Pair<Boolean, String> {
         val baseUrl = rawUrl.trim().trim('"', '\\'').trimEnd('/')
@@ -1963,7 +2122,8 @@ class GeminiTranslatorClient(
     fun transcribeAndTranslate(
         audioBytes: ByteArray,
         mimeType: String = "audio/wav",
-        previousContext: String = ""
+        previousContext: String = "",
+        preferLiveEndpoint: Boolean = false
     ): TranslationOutcome {
         if (audioBytes.size > 14 * 1024 * 1024) {
             return TranslationOutcome.Error("حجم فایل صوتی باید کمتر از ۱۴ مگابایت باشد")
@@ -1990,7 +2150,7 @@ class GeminiTranslatorClient(
 
         var backendError: String? = null
         if (cleanBackendUrl.startsWith("http://") || cleanBackendUrl.startsWith("https://")) {
-            when (val proxyResult = transcribeViaBackend(cleanBackendUrl, base64Audio, normalizedMime, previousContext)) {
+            when (val proxyResult = transcribeViaBackend(cleanBackendUrl, base64Audio, normalizedMime, previousContext, preferLiveEndpoint)) {
                 is TranslationOutcome.Success -> return proxyResult
                 is TranslationOutcome.NoSpeech -> return TranslationOutcome.NoSpeech
                 is TranslationOutcome.Error -> backendError = proxyResult.message
@@ -2005,16 +2165,17 @@ class GeminiTranslatorClient(
         }
 
         val contextNote = if (previousContext.isNotBlank()) {
-            "\\nPrevious caption already displayed (do NOT repeat it, only output NEW words spoken after it): \\"\$previousContext\\""
+            "\\nOverlap context already shown (skip repeated prefix words if already covered, output only new words): \\"\$previousContext\\""
         } else ""
 
         val prompt = """
-            Listen to this short audio clip from a video in ANY spoken language.
-            STRICT ANTI-HALLUCINATION RULE: Only transcribe and translate CLEAR, AUDIBLE human speech.
-            If there is only silence, music, background noise, or unclear/unintelligible sounds, return:
-            {"hasSpeech": false, "detectedLanguage": "بدون گفتار", "spanish": "", "persian": ""}
-            NEVER invent greetings, filler phrases, or imaginary dialogue.
-            Otherwise return JSON: {"hasSpeech": true, "detectedLanguage": "<language name in Persian>", "spanish": "<concise natural Spanish>", "persian": "<concise fluent Persian>"}.\$contextNote
+            Listen carefully to this short video audio clip in ANY spoken language.
+            STRICT ACCURACY & ANTI-HALLUCINATION RULES:
+            1. First write ONLY the exact human speech words you clearly hear in "heardText" (in the original language). NEVER guess or invent greetings/filler.
+            2. If there is only silence, background music, sound effects, noise, or unintelligible mumble, return:
+            {"hasSpeech": false, "heardText": "", "detectedLanguage": "بدون گفتار", "spanish": "", "persian": ""}
+            3. If clear human speech is heard, translate ONLY heardText accurately into concise Spanish (es-ES) and fluent Persian:
+            {"hasSpeech": true, "heardText": "<exact words heard>", "detectedLanguage": "<language name in Persian>", "spanish": "<concise natural Spanish>", "persian": "<concise fluent Persian>"}.\$contextNote
         """.trimIndent()
 
         var lastError = backendError ?: "خطا در ارتباط با هوش مصنوعی"
@@ -2037,7 +2198,7 @@ class GeminiTranslatorClient(
                         put("temperature", 0.0)
                         put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                     } else if (model == "gemini-4-hydrogen") {
-                        put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+                        put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
                     } else {
                         put("temperature", 0.0)
                     }
@@ -2114,11 +2275,12 @@ class GeminiTranslatorClient(
                     }
                     val parsed = JSONObject(jsonBody)
                     val hasSpeech = parsed.optBoolean("hasSpeech", true)
+                    val heardText = parsed.optString("heardText", "").trim()
                     val detected = parsed.optString("detectedLanguage", "خودکار").trim()
                     val spanish = parsed.optString("spanish", "").trim()
                     val persian = parsed.optString("persian", "").trim()
 
-                    if (!hasSpeech || detected.contains("بدون گفتار") || spanish.isBlank() || persian.isBlank()) {
+                    if (!hasSpeech || detected.contains("بدون گفتار") || heardText.length < 2 || spanish.isBlank() || persian.isBlank()) {
                         return TranslationOutcome.NoSpeech
                     }
 
@@ -2126,7 +2288,8 @@ class GeminiTranslatorClient(
                         BilingualCaption(
                             detectedLanguage = detected,
                             spanish = spanish,
-                            persian = persian
+                            persian = persian,
+                            heardText = heardText
                         )
                     )
                 }
@@ -2141,8 +2304,55 @@ class GeminiTranslatorClient(
         baseUrl: String,
         base64Audio: String,
         mimeType: String,
-        previousContext: String
+        previousContext: String,
+        preferLiveEndpoint: Boolean
     ): TranslationOutcome {
+        if (preferLiveEndpoint) {
+            val livePayload = JSONObject().apply {
+                put("audioBase64", base64Audio)
+                put("mimeType", mimeType)
+                put("sourceHint", "AndroidLive")
+                if (previousContext.isNotBlank()) {
+                    put("previousTranscript", previousContext)
+                }
+            }
+            val liveReq = Request.Builder()
+                .url("\$baseUrl/api/live-caption")
+                .post(livePayload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            try {
+                client.newCall(liveReq).execute().use { response ->
+                    val raw = response.body?.string() ?: ""
+                    val contentType = response.header("Content-Type") ?: ""
+                    if (response.code == 404) {
+                        // اگر سرور قدیمی‌تر باشد به مسیر transcribe-translate می‌رود
+                    } else if (contentType.contains("text/html", ignoreCase = true) || raw.trimStart().startsWith("<")) {
+                        return TranslationOutcome.Error(
+                            "لینک سرور عمومی نیست یا هنوز Deploy نشده است (\${response.code})"
+                        )
+                    } else if (response.isSuccessful) {
+                        val json = JSONObject(raw)
+                        val hasSpeech = json.optBoolean("hasSpeech", false)
+                        val heard = json.optString("heardText", "").trim()
+                        val detected = json.optString("detectedLanguage", "خودکار").trim()
+                        val es = json.optString("spanish", "").trim()
+                        val fa = json.optString("persian", "").trim()
+                        return if (!hasSpeech || detected.contains("بدون گفتار") || heard.length < 2 || es.isBlank() || fa.isBlank()) {
+                            TranslationOutcome.NoSpeech
+                        } else {
+                            TranslationOutcome.Success(BilingualCaption(detected, es, fa, heard))
+                        }
+                    } else {
+                        val serverErr = try { JSONObject(raw).optString("error", "") } catch (_: Exception) { "" }
+                        return TranslationOutcome.Error(serverErr.ifBlank { "خطای سرور ترجمه (\${response.code})" })
+                    }
+                }
+            } catch (_: Exception) {
+                return TranslationOutcome.Error("اتصال به سرور برنامه برقرار نشد")
+            }
+        }
+
         val payload = JSONObject().apply {
             put("audioBase64", base64Audio)
             put("mimeType", mimeType)
@@ -2656,70 +2866,82 @@ class TranscriptRepository(context: Context) {
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
             android:gravity="center_vertical"
+            android:layoutDirection="ltr"
             android:orientation="horizontal">
-
-            <ImageView
-                android:id="@+id/resize_handle"
-                android:layout_width="30dp"
-                android:layout_height="30dp"
-                android:contentDescription="تغییر اندازه پنجره"
-                android:padding="7dp"
-                android:scaleType="fitCenter"
-                android:src="@drawable/ic_simple_resize"
-                android:tint="#94A3B8" />
-
-            <View
-                android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
 
             <ImageButton
                 android:id="@+id/btn_pause_translate"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:layout_marginStart="6dp"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:layout_marginEnd="4dp"
                 android:background="@drawable/overlay_icon_btn_bg"
                 android:contentDescription="توقف یا ادامه ترجمه"
-                android:padding="9dp"
+                android:padding="7dp"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_simple_pause"
                 android:tint="#FBBF24" />
 
             <ImageButton
+                android:id="@+id/btn_clear_text"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:layout_marginEnd="4dp"
+                android:background="@drawable/overlay_icon_btn_bg"
+                android:contentDescription="حذف متن‌های پنجره"
+                android:padding="7dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_simple_clear"
+                android:tint="#FCA5A5" />
+
+            <ImageButton
                 android:id="@+id/btn_speak_es"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:layout_marginStart="6dp"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:layout_marginEnd="4dp"
                 android:background="@drawable/overlay_icon_btn_bg"
                 android:contentDescription="خواندن اسپانیایی"
-                android:padding="9dp"
+                android:padding="7dp"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_simple_volume"
                 android:tint="#38BDF8" />
 
             <ImageButton
                 android:id="@+id/btn_copy"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:layout_marginStart="6dp"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:layout_marginEnd="4dp"
                 android:background="@drawable/overlay_icon_btn_bg"
                 android:contentDescription="کپی متن"
-                android:padding="9dp"
+                android:padding="7dp"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_simple_copy"
                 android:tint="#E2E8F0" />
 
             <ImageButton
                 android:id="@+id/btn_save"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:layout_marginStart="6dp"
+                android:layout_width="32dp"
+                android:layout_height="32dp"
                 android:background="@drawable/overlay_icon_btn_bg"
                 android:contentDescription="ذخیره در برنامه"
-                android:padding="9dp"
+                android:padding="7dp"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_simple_bookmark"
                 android:tint="#34D399" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <ImageView
+                android:id="@+id/resize_handle"
+                android:layout_width="38dp"
+                android:layout_height="36dp"
+                android:contentDescription="تغییر اندازه پنجره"
+                android:padding="8dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_simple_resize"
+                android:tint="#94A3B8" />
         </LinearLayout>
     </LinearLayout>
 </FrameLayout>
@@ -2871,12 +3093,18 @@ class TranscriptRepository(context: Context) {
                             android:id="@+id/btn_color_indigo"
                             android:layout_width="0dp"
                             android:layout_height="38dp"
-                            android:layout_marginEnd="4dp"
                             android:layout_weight="1"
                             android:backgroundTint="#1E1B4B"
                             android:text="نیلی"
                             android:textColor="#F8FAFC"
                             android:textSize="11sp" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:orientation="horizontal">
 
                         <Button
                             android:id="@+id/btn_color_emerald"
@@ -2886,6 +3114,17 @@ class TranscriptRepository(context: Context) {
                             android:layout_weight="1"
                             android:backgroundTint="#14261C"
                             android:text="سبز"
+                            android:textColor="#F8FAFC"
+                            android:textSize="11sp" />
+
+                        <Button
+                            android:id="@+id/btn_color_purple"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="4dp"
+                            android:layout_weight="1"
+                            android:backgroundTint="#4C1D95"
+                            android:text="بنفش"
                             android:textColor="#F8FAFC"
                             android:textSize="11sp" />
 
@@ -3006,6 +3245,36 @@ class TranscriptRepository(context: Context) {
                             android:textColor="#F8FAFC"
                             android:textSize="11sp" />
                     </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="عرض افقی پنجره"
+                            android:textColor="#CBD5E1"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:id="@+id/tv_width_value"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="320dp"
+                            android:textColor="#38BDF8"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
+                    <SeekBar
+                        android:id="@+id/seek_window_width"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp" />
 
                     <TextView
                         android:layout_width="match_parent"
@@ -3565,6 +3834,26 @@ class TranscriptRepository(context: Context) {
     <path
         android:fillColor="#00000000"
         android:pathData="M6,4H18V20L12,15.5L6,20Z"
+        android:strokeWidth="2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>
+`,
+  },
+  {
+    path: 'app/src/main/res/drawable/ic_simple_clear.xml',
+    label: 'ic_simple_clear.xml',
+    language: 'xml',
+    description: 'آیکون ساده پاک کردن متن‌های پنجره شناور',
+    content: `<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M4,7H20M9,7V4H15V7M7,7L8,20H16L17,7"
         android:strokeWidth="2"
         android:strokeColor="#FFFFFF"
         android:strokeLineCap="round"

@@ -9,6 +9,7 @@ import {
   Play,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Volume2,
   X,
 } from 'lucide-react';
@@ -43,6 +44,8 @@ interface FloatingOverlayWindowProps {
   copiedLabel?: string | null;
   selectedSegmentIds?: string[];
   onToggleSelectSegment?: (segmentId: string) => void;
+  clearedBeforeIndex?: number;
+  onClearTexts?: () => void;
 }
 
 export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
@@ -65,6 +68,8 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
   copiedLabel = null,
   selectedSegmentIds = [],
   onToggleSelectSegment,
+  clearedBeforeIndex = 0,
+  onClearTexts,
 }) => {
   const [position, setPosition] = useState({ x: 14, y: 66 });
   const [isDragging, setIsDragging] = useState(false);
@@ -82,8 +87,11 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
     origH: number;
     origX: number;
   } | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const activeItemRef = useRef<HTMLDivElement | null>(null);
+
+  const getStageWidth = () => overlayRef.current?.parentElement?.clientWidth || 360;
 
   useEffect(() => {
     const activeSelection = window.getSelection()?.toString().trim();
@@ -136,7 +144,9 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
     if (Math.abs(dx) > 5 || Math.abs(dy) > 5) {
       didDragRef.current = true;
     }
-    const maxX = Math.max(8, 360 - (isCollapsed ? 64 : prefs.width) - 8);
+    const stageWidth = getStageWidth();
+    const effectiveW = isCollapsed ? 64 : Math.min(prefs.width, stageWidth - 12);
+    const maxX = Math.max(6, stageWidth - effectiveW - 6);
     const maxY = Math.max(12, 580 - (isCollapsed ? 64 : prefs.height));
     setPosition({
       x: Math.max(6, Math.min(maxX, dragStartRef.current.origX + dx)),
@@ -167,14 +177,50 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
     // Bottom-left handle: pulling left grows width while shifting x left to keep right edge anchored
     const dx = resizeStartRef.current.startX - e.clientX;
     const dy = e.clientY - resizeStartRef.current.startY;
+    const stageWidth = getStageWidth();
     const clamped = clampOverlayDimensions(
       resizeStartRef.current.origW + dx,
       resizeStartRef.current.origH + dy
     );
-    const widthDelta = clamped.width - resizeStartRef.current.origW;
-    const nextX = Math.max(6, Math.min(354 - clamped.width, resizeStartRef.current.origX - widthDelta));
+    const boundedWidth = Math.min(clamped.width, stageWidth - 12);
+    const widthDelta = boundedWidth - resizeStartRef.current.origW;
+    const nextX = Math.max(6, Math.min(stageWidth - 6 - boundedWidth, resizeStartRef.current.origX - widthDelta));
     setPosition((prev) => ({ ...prev, x: nextX }));
-    onUpdatePrefs(clamped);
+    onUpdatePrefs({ width: boundedWidth, height: clamped.height });
+  };
+
+  const rightResizeStartRef = useRef<{
+    startX: number;
+    origW: number;
+    origX: number;
+  } | null>(null);
+
+  const handleRightResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsResizing(true);
+    rightResizeStartRef.current = {
+      startX: e.clientX,
+      origW: prefs.width,
+      origX: position.x,
+    };
+  };
+
+  const handleRightResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isResizing || !rightResizeStartRef.current) return;
+    const stageWidth = getStageWidth();
+    const dx = e.clientX - rightResizeStartRef.current.startX;
+    const maxWFromPos = Math.max(220, stageWidth - 6 - rightResizeStartRef.current.origX);
+    const clamped = clampOverlayDimensions(
+      Math.min(maxWFromPos, rightResizeStartRef.current.origW + dx),
+      prefs.height
+    );
+    onUpdatePrefs({ width: clamped.width });
+  };
+
+  const handleRightResizePointerUp = () => {
+    setIsResizing(false);
+    rightResizeStartRef.current = null;
   };
 
   const handleResizePointerUp = () => {
@@ -182,8 +228,12 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
     resizeStartRef.current = null;
   };
 
+  const visibleSegments = segments.slice(
+    Math.min(clearedBeforeIndex, Math.max(0, activeSegmentIndex + 1)),
+    Math.max(1, activeSegmentIndex + 1)
+  );
+
   const handleCopyAll = (mode: ClipboardMode) => {
-    const visibleSegments = segments.slice(0, Math.max(1, activeSegmentIndex + 1));
     const formatted = formatSegmentsForClipboard(visibleSegments, mode);
     if (formatted) {
       onCopyText(
@@ -193,7 +243,6 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
     }
   };
 
-  const visibleSegments = segments.slice(0, Math.max(1, activeSegmentIndex + 1));
   const latestSegment = visibleSegments[visibleSegments.length - 1];
   const lightSurface = isLightColor(prefs.bgColor);
   const bgRgba = hexToRgba(prefs.bgColor, prefs.opacity);
@@ -255,23 +304,35 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
 
   return (
     <div
+      ref={overlayRef}
       data-testid="floating-overlay-window"
       style={{
         top: `${position.y}px`,
-        left: `${Math.min(position.x, Math.max(6, 354 - prefs.width))}px`,
+        left: `${Math.max(6, Math.min(position.x, getStageWidth() - 6 - Math.min(prefs.width, getStageWidth() - 12)))}px`,
         width: `${prefs.width}px`,
+        maxWidth: 'calc(100% - 12px)',
         height: `${prefs.height}px`,
         backgroundColor: bgRgba,
       }}
       className={`absolute z-20 flex flex-col rounded-2xl border shadow-2xl backdrop-blur-xl transition-shadow ${borderClass}`}
     >
+      {/* Right-edge horizontal drag handle */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="تغییر عرض پنجره شناور"
+        onPointerDown={handleRightResizePointerDown}
+        onPointerMove={handleRightResizePointerMove}
+        onPointerUp={handleRightResizePointerUp}
+        className="absolute inset-y-10 right-0 z-30 w-2.5 touch-none cursor-ew-resize"
+      />
       {/* WindowManager Drag Handle & Top Actions */}
       <div className={`flex shrink-0 items-center justify-between border-b px-3 py-1.5 ${dividerClass}`}>
         <div
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
-          className={`flex min-w-0 flex-1 cursor-grab items-center gap-1.5 text-xs select-none active:cursor-grabbing ${
+          className={`flex min-w-0 flex-1 touch-none cursor-grab items-center gap-1.5 text-xs select-none active:cursor-grabbing ${
             lightSurface ? 'text-slate-700' : 'text-slate-300'
           }`}
         >
@@ -292,6 +353,22 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {onClearTexts && (
+            <button
+              type="button"
+              data-testid="btn-clear-overlay-text"
+              onClick={onClearTexts}
+              aria-label="حذف متن‌های کادر"
+              title="حذف متن‌های پنجره"
+              className={`flex min-h-[34px] min-w-[34px] items-center justify-center rounded-lg transition-colors ${
+                lightSurface
+                  ? 'text-slate-700 hover:bg-slate-900/10'
+                  : 'text-slate-300 hover:bg-white/10'
+              }`}
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowInlineSettings((s) => !s)}
@@ -368,8 +445,8 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
 
           <div className="flex items-center justify-between gap-2">
             <span>رنگ پنجره</span>
-            <div className="flex items-center gap-1.5">
-              {OVERLAY_COLOR_PRESETS.slice(0, 5).map((preset) => (
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              {OVERLAY_COLOR_PRESETS.map((preset) => (
                 <button
                   key={preset.hex}
                   type="button"
@@ -423,7 +500,15 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
         onPointerDown={(e) => e.stopPropagation()}
         className="custom-scrollbar min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3 py-2.5 select-text cursor-text"
       >
-        {visibleSegments.map((seg, idx) => {
+        {visibleSegments.length === 0 ? (
+          <div
+            data-testid="overlay-cleared-placeholder"
+            className={`flex h-full min-h-[80px] items-center justify-center rounded-xl border border-dashed px-3 py-4 text-center text-xs ${dividerClass} ${mutedTextClass}`}
+          >
+            متن‌های پنجره پاک شد • در انتظار جمله جدید...
+          </div>
+        ) : (
+          visibleSegments.map((seg, idx) => {
           const isCurrent = idx === visibleSegments.length - 1;
           const esKey = `overlay-es-${seg.id}`;
           const isChecked = selectedSegmentIds.includes(seg.id);
@@ -499,7 +584,8 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
               </p>
             </div>
           );
-        })}
+          })
+        )}
       </div>
 
       {/* Quick Actions When Text Is Highlighted Inside Overlay */}
@@ -538,7 +624,7 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
 
       {/* Bottom Floating Action Bar + Corner Resize Grip */}
       <div className={`relative shrink-0 border-t px-2.5 py-2 ${dividerClass}`}>
-        <div className="grid grid-cols-4 gap-1.5 pl-4">
+        <div className="grid grid-cols-4 gap-1.5 pl-6">
           <button
             type="button"
             onClick={onTogglePause}
@@ -605,20 +691,20 @@ export const FloatingOverlayWindow: React.FC<FloatingOverlayWindowProps> = ({
           </button>
         </div>
 
-        {/* Drag-to-resize corner handle (bottom-left) */}
+        {/* Drag-to-resize corner handle (bottom-left, touch-safe) */}
         <button
           type="button"
           onPointerDown={handleResizePointerDown}
           onPointerMove={handleResizePointerMove}
           onPointerUp={handleResizePointerUp}
           aria-label="تغییر اندازه پنجره شناور"
-          title="بکشید تا اندازه پنجره تغییر کند"
-          className={`absolute bottom-1 left-1 flex h-6 w-6 cursor-nesw-resize items-end justify-start rounded p-1 select-none ${
+          title="بکشید تا عرض و ارتفاع پنجره تغییر کند"
+          className={`absolute bottom-0.5 left-0.5 flex h-8 w-8 touch-none cursor-nesw-resize items-end justify-start rounded p-1.5 select-none ${
             lightSurface ? 'text-slate-600 hover:text-slate-900' : 'text-slate-400 hover:text-sky-300'
           }`}
         >
-          <svg className="h-3 w-3" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-            <path d="M2 10L10 2M2 6L6 2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          <svg className="h-3.5 w-3.5" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M2 10L10 2M2 6L6 2" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
           </svg>
         </button>
       </div>

@@ -69,6 +69,7 @@ export const ScrollingReelsStage: React.FC<ScrollingReelsStageProps> = ({
   const [justSaved, setJustSaved] = useState(false);
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null);
   const [selectedSegmentIds, setSelectedSegmentIds] = useState<string[]>([]);
+  const [clearedBeforeIndex, setClearedBeforeIndex] = useState(0);
 
   const activeReel = SAMPLE_REELS[reelIndex];
   const selectedSegments = activeReel.segments.filter((s) => selectedSegmentIds.includes(s.id));
@@ -86,6 +87,7 @@ export const ScrollingReelsStage: React.FC<ScrollingReelsStageProps> = ({
         if (prev + 1 < activeReel.segments.length) {
           return prev + 1;
         }
+        setClearedBeforeIndex(0);
         return 0;
       });
     }, 3800);
@@ -96,6 +98,7 @@ export const ScrollingReelsStage: React.FC<ScrollingReelsStageProps> = ({
     const normalized = (nextIdx + SAMPLE_REELS.length) % SAMPLE_REELS.length;
     setReelIndex(normalized);
     setActiveSegmentIndex(0);
+    setClearedBeforeIndex(0);
     setJustSaved(false);
     setSelectedSegmentIds([]);
   };
@@ -174,6 +177,8 @@ export const ScrollingReelsStage: React.FC<ScrollingReelsStageProps> = ({
               copiedLabel={copiedLabel}
               selectedSegmentIds={selectedSegmentIds}
               onToggleSelectSegment={toggleSelectSegment}
+              clearedBeforeIndex={clearedBeforeIndex}
+              onClearTexts={() => setClearedBeforeIndex(activeSegmentIndex + 1)}
             />
 
             {/* Bottom Video Scroller Controls */}
@@ -586,7 +591,10 @@ export const ScrollingReelsStage: React.FC<ScrollingReelsStageProps> = ({
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => setActiveSegmentIndex(idx)}
+                            onClick={() => {
+                              setClearedBeforeIndex(0);
+                              setActiveSegmentIndex(idx);
+                            }}
                             className="rounded bg-white/5 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-white/10"
                           >
                             نمایش در کادر

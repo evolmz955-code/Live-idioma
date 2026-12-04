@@ -55,6 +55,7 @@ export const SavedArchiveView: React.FC<SavedArchiveViewProps> = ({
   } | null>(null);
 
   const wordCacheRef = useRef<Map<string, WordMeaningResult>>(new Map());
+  const lookupRequestIdRef = useRef(0);
 
   const filteredItems = useMemo(
     () => filterSavedTranscripts(items, query, sourceFilter),
@@ -69,7 +70,7 @@ export const SavedArchiveView: React.FC<SavedArchiveViewProps> = ({
     a.href = url;
     a.download = 'live-idioma-saved-transcripts.txt';
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   };
 
   const handleCopyItem = async (item: SavedTranscript) => {
@@ -81,6 +82,8 @@ export const SavedArchiveView: React.FC<SavedArchiveViewProps> = ({
   const handleWordClick = async (word: string, sentence: string, isSpanish: boolean) => {
     const cleanWord = word.trim();
     if (!cleanWord) return;
+
+    const requestId = ++lookupRequestIdRef.current;
 
     const cacheKey = buildWordLookupCacheKey(cleanWord, isSpanish, sentence);
     const cached = wordCacheRef.current.get(cacheKey);
@@ -113,6 +116,8 @@ export const SavedArchiveView: React.FC<SavedArchiveViewProps> = ({
       });
 
       const data = (await response.json()) as Partial<WordMeaningResult> & { error?: string };
+      if (lookupRequestIdRef.current !== requestId) return;
+
       if (response.ok && data.meaningPersian) {
         const result: WordMeaningResult = {
           word: data.word || cleanWord,
@@ -157,6 +162,7 @@ export const SavedArchiveView: React.FC<SavedArchiveViewProps> = ({
         result: null,
       });
     } catch {
+      if (lookupRequestIdRef.current !== requestId) return;
       const offlineFallback = lookupOfflineWordMeaning(cleanWord);
       if (offlineFallback) {
         wordCacheRef.current.set(cacheKey, offlineFallback);

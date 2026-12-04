@@ -99,6 +99,8 @@ class FloatingTranslatorService : Service() {
     private var isTranslationPaused = false
     @Volatile
     private var activeAudioSourceMode = "playback"
+    @Volatile
+    private var lastContextLine = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -186,6 +188,13 @@ class FloatingTranslatorService : Service() {
         }
 
         if (hasProjectionToken && resultData != null) {
+            mediaProjection?.let { oldProj ->
+                try {
+                    oldProj.unregisterCallback(projectionCallback)
+                    oldProj.stop()
+                } catch (_: Exception) {
+                }
+            }
             val projectionManager =
                 getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val projection = projectionManager.getMediaProjection(resultCode, resultData)
@@ -222,8 +231,8 @@ class FloatingTranslatorService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = 36
+            gravity = Gravity.TOP or Gravity.LEFT
+            x = 24
             y = 220
         }
 
@@ -266,6 +275,10 @@ class FloatingTranslatorService : Service() {
             toggleTranslationPause()
         }
 
+        overlayView.findViewById<ImageButton>(R.id.btn_clear_text).setOnClickListener {
+            clearCaptions()
+        }
+
         overlayView.findViewById<ImageButton>(R.id.btn_copy).setOnClickListener {
             copyCurrentTranscript()
         }
@@ -281,6 +294,18 @@ class FloatingTranslatorService : Service() {
         }
 
         windowManager.addView(overlayView, layoutParams)
+    }
+
+    private fun clearCaptions() {
+        spanishHistory.clear()
+        persianHistory.clear()
+        latestSpanish = ""
+        latestPersian = ""
+        lastContextLine = ""
+        tvSpanish.text = ""
+        tvPersian.text = ""
+        tvDetectedLang.text = "متن پاک شد • در حال گوش دادن..."
+        Toast.makeText(this, "متن‌های پنجره پاک شد", Toast.LENGTH_SHORT).show()
     }
 
     private fun toggleTranslationPause() {
@@ -340,45 +365,56 @@ class FloatingTranslatorService : Service() {
         var initialTouchX = 0f
         var initialTouchY = 0f
 
-        resizeHandle.setOnTouchListener { _, event ->
+        resizeHandle.setOnTouchListener { view, event ->
             val density = resources.displayMetrics.density
-            val minW = (240 * density).toInt()
-            val maxW = (395 * density).toInt()
+            val screenWidthPx = resources.displayMetrics.widthPixels
+            val minW = (248 * density).toInt()
+            val maxW = (screenWidthPx - (20 * density).toInt()).coerceIn((320 * density).toInt(), (430 * density).toInt())
             val minH = (100 * density).toInt()
-            val maxH = (320 * density).toInt()
-            val isRtl = panelView.layoutDirection == View.LAYOUT_DIRECTION_RTL
+            val maxH = (340 * density).toInt()
 
-            when (event.action) {
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    initialWidthPx = panelView.width.coerceIn(minW, maxW)
-                    initialScrollHeightPx = captionScroll.height.coerceIn(minH, maxH)
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                    initialWidthPx = (if (panelView.width > 0) panelView.width else panelView.layoutParams.width).coerceIn(minW, maxW)
+                    initialScrollHeightPx = (if (captionScroll.height > 0) captionScroll.height else captionScroll.layoutParams.height).coerceIn(minH, maxH)
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val rawDx = (event.rawX - initialTouchX).toInt()
-                    val signedDx = if (isRtl) -rawDx else rawDx
+                    // با Gravity.TOP | Gravity.LEFT و نوار LTR، دستگیره همیشه گوشه پایین-راست است: کشیدن به راست عرض را زیاد می‌کند
+                    val dx = (event.rawX - initialTouchX).toInt()
                     val dy = (event.rawY - initialTouchY).toInt()
-                    val newW = (initialWidthPx + signedDx).coerceIn(minW, maxW)
+                    val newW = (initialWidthPx + dx).coerceIn(minW, maxW)
                     val newH = (initialScrollHeightPx + dy).coerceIn(minH, maxH)
 
                     val panelLp = panelView.layoutParams
                     panelLp.width = newW
                     panelView.layoutParams = panelLp
+                    panelView.requestLayout()
 
                     val scrollLp = captionScroll.layoutParams
                     scrollLp.height = newH
                     captionScroll.layoutParams = scrollLp
+                    captionScroll.requestLayout()
 
-                    layoutParams.width = WindowManager.LayoutParams.WRAP_CONTENT
+                    val maxAllowedX = (screenWidthPx - newW - (8 * density).toInt()).coerceAtLeast(0)
+                    if (layoutParams.x > maxAllowedX) {
+                        layoutParams.x = maxAllowedX
+                    }
+                    if (!isCollapsedToBubble) {
+                        layoutParams.width = newW
+                    }
                     layoutParams.height = WindowManager.LayoutParams.WRAP_CONTENT
+                    overlayView.requestLayout()
                     windowManager.updateViewLayout(overlayView, layoutParams)
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    val widthDp = (panelView.width / density).toInt().coerceIn(240, 395)
-                    val captionDp = (captionScroll.height / density).toInt().coerceIn(100, 320)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                    val widthDp = (panelView.layoutParams.width / density).toInt().coerceIn(248, 430)
+                    val captionDp = (captionScroll.layoutParams.height / density).toInt().coerceIn(100, 340)
                     getSharedPreferences("live_idioma_prefs", MODE_PRIVATE)
                         .edit()
                         .putInt("windowWidthDp", widthDp)
@@ -406,7 +442,7 @@ class FloatingTranslatorService : Service() {
         )
         val drawable = android.graphics.drawable.GradientDrawable().apply {
             setColor(tinted)
-            cornerRadius = 48f
+            cornerRadius = 16f * resources.displayMetrics.density
             setStroke(2, 0x33FFFFFF)
         }
         panelView.background = drawable
@@ -414,20 +450,32 @@ class FloatingTranslatorService : Service() {
 
     private fun applyWindowSize(widthDp: Int, captionHeightDp: Int) {
         val density = resources.displayMetrics.density
+        val maxDp = ((resources.displayMetrics.widthPixels / density) - 20f).toInt().coerceIn(320, 430)
+        val targetWidthPx = (widthDp.coerceIn(248, maxDp) * density).toInt()
         val panelLp = panelView.layoutParams
-        panelLp.width = (widthDp.coerceIn(240, 395) * density).toInt()
+        panelLp.width = targetWidthPx
         panelView.layoutParams = panelLp
+        panelView.requestLayout()
 
         val scrollLp = captionScroll.layoutParams
-        scrollLp.height = (captionHeightDp.coerceIn(100, 320) * density).toInt()
+        scrollLp.height = (captionHeightDp.coerceIn(100, 340) * density).toInt()
         captionScroll.layoutParams = scrollLp
+        captionScroll.requestLayout()
+
+        if (!isCollapsedToBubble) {
+            layoutParams.width = targetWidthPx
+        }
     }
 
     private fun toggleCollapse(collapse: Boolean) {
         isCollapsedToBubble = collapse
         bubbleView.visibility = if (collapse) View.VISIBLE else View.GONE
         panelView.visibility = if (collapse) View.GONE else View.VISIBLE
-        layoutParams.width = WindowManager.LayoutParams.WRAP_CONTENT
+        layoutParams.width = if (collapse) {
+            WindowManager.LayoutParams.WRAP_CONTENT
+        } else {
+            panelView.layoutParams.width.takeIf { it > 0 } ?: WindowManager.LayoutParams.WRAP_CONTENT
+        }
         layoutParams.height = WindowManager.LayoutParams.WRAP_CONTENT
         windowManager.updateViewLayout(overlayView, layoutParams)
     }
@@ -452,12 +500,12 @@ class FloatingTranslatorService : Service() {
             tvDetectedLang.text = initialLabel
         }
 
-        // Producer: ضبط پیوسته و موازی با ترجمه بدون قطع و وصل بین قطعات
+        // Producer: ضبط پیوسته و موازی با هم‌پوشانی ۳۵۰ میلی‌ثانیه‌ای برای جلوگیری از بریده شدن کلمات و کاهش شدید تاخیر
         producerJob = serviceScope.launch(Dispatchers.IO) {
             var digitalSilenceCount = 0
             val onChunk: (CapturedAudioChunk) -> Unit = { chunk ->
                 if (!isTranslationPaused) {
-                    val hasSpeechEnergy = chunk.rms >= 105.0 || chunk.peak >= 420
+                    val hasSpeechEnergy = chunk.isLikelySpeech && (chunk.rms >= 140.0 || chunk.peak >= 620)
                     if (chunk.isDigitalSilence && captureHelper.isMediaAudioPlaying()) {
                         digitalSilenceCount++
                         if (digitalSilenceCount >= 3) {
@@ -481,14 +529,16 @@ class FloatingTranslatorService : Service() {
 
             if (activeAudioSourceMode == "mic") {
                 captureHelper.streamMicCaptureChunks(
-                    chunkDurationMs = 2400L,
+                    chunkDurationMs = 1450L,
+                    overlapMs = 350L,
                     shouldContinue = { isActive && activeAudioSourceMode == "mic" },
                     isPaused = { isTranslationPaused },
                     onChunk = onChunk
                 )
             } else {
                 captureHelper.streamPlaybackCaptureChunks(
-                    chunkDurationMs = 2400L,
+                    chunkDurationMs = 1450L,
+                    overlapMs = 350L,
                     shouldContinue = { isActive && activeAudioSourceMode != "mic" },
                     isPaused = { isTranslationPaused },
                     onChunk = onChunk
@@ -497,22 +547,25 @@ class FloatingTranslatorService : Service() {
             audioChannel.close()
         }
 
-        // Consumer: ترجمه موازی جدیدترین قطعه صوتی بدون عقب افتادن از ویدیو
+        // Consumer: ترجمه موازی سریع‌ترین قطعه صوتی بدون عقب افتادن از ویدیو
         consumerJob = serviceScope.launch(Dispatchers.IO) {
-            var lastContextLine = ""
+            lastContextLine = ""
             for (chunk in audioChannel) {
                 if (!isActive) break
                 if (isTranslationPaused) continue
 
-                when (val outcome = geminiClient.transcribeAndTranslate(chunk.wavBytes, "audio/wav", lastContextLine)) {
+                when (val outcome = geminiClient.transcribeAndTranslate(chunk.wavBytes, "audio/wav", lastContextLine, preferLiveEndpoint = true)) {
                     is TranslationOutcome.Success -> {
                         val result = outcome.caption
                         val newEs = result.spanish.trim()
                         val newFa = result.persian.trim()
                         if (newEs.isNotBlank() && newFa.isNotBlank() && !isTranslationPaused) {
-                            val isDuplicate = spanishHistory.lastOrNull()?.equals(newEs, ignoreCase = true) == true
+                            val normNew = newEs.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), "").replace(Regex("\\s+"), " ").trim()
+                            val normLast = spanishHistory.lastOrNull()?.lowercase()?.replace(Regex("[^\\p{L}\\p{N}\\s]"), "")?.replace(Regex("\\s+"), " ")?.trim() ?: ""
+                            val isDuplicate = normNew.isEmpty() || normNew == normLast
                             if (!isDuplicate) {
-                                lastContextLine = newEs.lines().lastOrNull()?.take(140) ?: newEs.take(140)
+                                val anchor = result.heardText.ifBlank { newEs }
+                                lastContextLine = anchor.lines().lastOrNull()?.take(120) ?: anchor.take(120)
                                 withContext(Dispatchers.Main) {
                                     spanishHistory.add(newEs)
                                     persianHistory.add(newFa)
@@ -543,7 +596,7 @@ class FloatingTranslatorService : Service() {
                         withContext(Dispatchers.Main) {
                             tvDetectedLang.text = outcome.message
                         }
-                        delay(400L)
+                        delay(350L)
                     }
                 }
             }

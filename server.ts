@@ -37,6 +37,164 @@ async function startServer() {
     res.json({ ok: true, hasKey: Boolean(process.env.GEMINI_API_KEY) });
   });
 
+  app.post('/api/live-caption', async (req, res) => {
+    try {
+      const { audioBase64, mimeType, previousTranscript, sourceHint } = req.body as {
+        audioBase64?: string;
+        mimeType?: string;
+        previousTranscript?: string;
+        sourceHint?: string;
+      };
+
+      if (!audioBase64 || typeof audioBase64 !== 'string') {
+        res.status(400).json({ error: 'فایل صوتی ارسال نشده است.' });
+        return;
+      }
+
+      const cleanBase64 = (audioBase64.includes(',') ? audioBase64.split(',')[1] : audioBase64).trim();
+      if (!cleanBase64 || cleanBase64.length < 16) {
+        res.json({ hasSpeech: false, heardText: '', detectedLanguage: 'بدون گفتار', spanish: '', persian: '' });
+        return;
+      }
+
+      const baseMime =
+        mimeType && typeof mimeType === 'string'
+          ? mimeType.split(';')[0].trim().toLowerCase()
+          : 'audio/wav';
+      const safeMime = baseMime === 'audio/mpeg' ? 'audio/mp3' : baseMime || 'audio/wav';
+      const ai = getGeminiClient();
+
+      const liveSchema = {
+        type: Type.OBJECT,
+        properties: {
+          hasSpeech: {
+            type: Type.BOOLEAN,
+            description: 'True ONLY if clear, intelligible human speech is audible.',
+          },
+          heardText: {
+            type: Type.STRING,
+            description: 'Exact short transcript of the spoken words heard in the original language. Empty if unclear/silence/music.',
+          },
+          detectedLanguage: {
+            type: Type.STRING,
+            description: 'Detected spoken language name in Persian (or "بدون گفتار").',
+          },
+          spanish: {
+            type: Type.STRING,
+            description: 'Natural concise Spanish (es-ES) translation of heardText.',
+          },
+          persian: {
+            type: Type.STRING,
+            description: 'Natural concise Persian translation of heardText.',
+          },
+        },
+        required: ['hasSpeech', 'heardText', 'detectedLanguage', 'spanish', 'persian'],
+      };
+
+      const cleanPrevious =
+        typeof previousTranscript === 'string' ? previousTranscript.trim().slice(-140) : '';
+
+      const prompt = [
+        'Listen to this short live video audio clip in ANY spoken language.',
+        'STRICT ACCURACY & ANTI-HALLUCINATION RULES:',
+        '1. First, set heardText to ONLY the exact human speech words you clearly hear in the original language. NEVER guess, paraphrase from silence, or invent greetings/filler.',
+        '2. If there is only silence, background music, sound effects, noise, or unintelligible mumble, set hasSpeech=false, heardText="", detectedLanguage="بدون گفتار", spanish="", persian="".',
+        '3. If clear human speech is heard, translate ONLY heardText accurately into concise natural Spanish (es-ES) and fluent Persian.',
+        cleanPrevious
+          ? `Overlap context already shown (skip repeated prefix words if already covered, output only new words): "${cleanPrevious}"`
+          : '',
+        sourceHint ? `Source: ${sourceHint}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const liveModels = ['gemini-4-hydrogen', 'gemini-2.5-flash', 'gemini-3.1-flash-lite'] as const;
+      let rawText = '';
+      let lastErr: unknown;
+
+      for (const model of liveModels) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: safeMime,
+                    data: cleanBase64,
+                  },
+                },
+                { text: prompt },
+              ],
+            },
+            config: {
+              systemInstruction:
+                'You are a real-time high-accuracy speech captioner. Transcribe heardText verbatim first, then translate cleanly to Spanish and Persian. Return hasSpeech:false for non-speech.',
+              responseMimeType: 'application/json',
+              responseSchema: liveSchema,
+              ...(model === 'gemini-4-hydrogen'
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                : model === 'gemini-2.5-flash'
+                ? { temperature: 0, thinkingConfig: { thinkingBudget: 0 } }
+                : { temperature: 0 }),
+            },
+          });
+          rawText = (response.text ?? '{}').trim();
+          if (rawText) break;
+        } catch (modelErr) {
+          lastErr = modelErr;
+          console.warn(
+            `[/api/live-caption] model ${model} failed:`,
+            modelErr instanceof Error ? modelErr.message : modelErr
+          );
+        }
+      }
+
+      if (!rawText && lastErr) {
+        throw lastErr;
+      }
+
+      const parsed = JSON.parse(rawText || '{}') as {
+        hasSpeech?: boolean;
+        heardText?: string;
+        detectedLanguage?: string;
+        spanish?: string;
+        persian?: string;
+      };
+
+      const heard = (parsed.heardText || '').trim();
+      const detectedLang = (parsed.detectedLanguage || 'خودکار').trim();
+      const spanish = (parsed.spanish || '').trim();
+      const persian = (parsed.persian || '').trim();
+      const hasSpeech = Boolean(parsed.hasSpeech) && !detectedLang.includes('بدون گفتار') && heard.length >= 2 && spanish.length > 0 && persian.length > 0;
+
+      if (!hasSpeech) {
+        res.json({ hasSpeech: false, heardText: '', detectedLanguage: 'بدون گفتار', spanish: '', persian: '' });
+        return;
+      }
+
+      res.json({
+        hasSpeech: true,
+        heardText: heard,
+        detectedLanguage: detectedLang,
+        spanish,
+        persian,
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'خطا در ترجمه زنده';
+      console.error('[/api/live-caption]', message);
+      if (message.includes('429') || message.includes('RESOURCE_EXHAUSTED')) {
+        res.status(429).json({ error: 'سقف درخواست موقتاً پر شد' });
+        return;
+      }
+      if (message.includes('API_KEY_INVALID') || message.includes('API key') || message.includes('not configured')) {
+        res.status(401).json({ error: 'کلید سرور معتبر نیست' });
+        return;
+      }
+      res.status(500).json({ error: 'خطا در پردازش صوت زنده' });
+    }
+  });
+
   app.post('/api/transcribe-translate', async (req, res) => {
     try {
       const { audioBase64, mimeType, sourceHint, previousSpanish } = req.body as {
@@ -80,16 +238,20 @@ async function startServer() {
                   type: Type.STRING,
                   description: 'Segment timestamp in MM:SS format.',
                 },
+                heardText: {
+                  type: Type.STRING,
+                  description: 'Exact spoken words heard in the original language.',
+                },
                 spanish: {
                   type: Type.STRING,
-                  description: 'Natural Spanish text for this segment.',
+                  description: 'Natural Spanish text translating heardText.',
                 },
                 persian: {
                   type: Type.STRING,
-                  description: 'Fluent Persian translation for this segment.',
+                  description: 'Fluent Persian translation of heardText.',
                 },
               },
-              required: ['timestamp', 'spanish', 'persian'],
+              required: ['timestamp', 'heardText', 'spanish', 'persian'],
             },
           },
         },
@@ -97,17 +259,17 @@ async function startServer() {
       };
 
       const cleanPrevious =
-        typeof previousSpanish === 'string' ? previousSpanish.trim().slice(-240) : '';
+        typeof previousSpanish === 'string' ? previousSpanish.trim().slice(-200) : '';
 
       const bilingualPrompt = [
         'Listen carefully to the spoken audio in this video/audio clip (any language: English, Persian, Arabic, French, Japanese, German, Turkish, Spanish, Korean, etc.).',
-        'CRITICAL ANTI-HALLUCINATION RULE: Only transcribe and translate ACTUAL clearly audible human speech you hear in this audio.',
-        'If the clip contains only silence, quiet static, music without lyrics, sound effects, or unintelligible noise, return detectedLanguage as "بدون گفتار" and segments as []. NEVER invent, guess, or add greetings.',
+        'CRITICAL ANTI-HALLUCINATION RULE: For every segment, first transcribe the ACTUAL clearly audible words in heardText (original language). Only invent NOTHING.',
+        'If the clip contains only silence, quiet static, music without lyrics, sound effects, or unintelligible noise, return detectedLanguage as "بدون گفتار" and segments as []. NEVER invent greetings or filler.',
         '1. Detect the primary spoken language in Persian (e.g. "انگلیسی", "ژاپنی", "فرانسوی", "عربی", "اسپانیایی") or "بدون گفتار".',
         '2. Split clear speech into concise subtitle segments with sequential MM:SS timestamps.',
-        '3. For each spoken segment, output natural Spanish ("spanish") and fluent Persian ("persian").',
+        '3. Transcribe original speech into heardText, then translate faithfully into natural Spanish (es-ES) and fluent Persian.',
         cleanPrevious
-          ? `Continuity hint (previous line already shown — do NOT repeat it, only translate NEW speech): "${cleanPrevious}"`
+          ? `Continuity hint (previous line already shown — skip repeated prefix and only output NEW words): "${cleanPrevious}"`
           : '',
         sourceHint ? `Context hint: ${sourceHint}` : '',
       ]
@@ -115,7 +277,7 @@ async function startServer() {
         .join('\n');
 
       let rawText = '';
-      const multimodalModels = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'gemini-2.5-flash'] as const;
+      const multimodalModels = ['gemini-4-hydrogen', 'gemini-2.5-flash', 'gemini-3.1-flash-lite'] as const;
       let lastErr: unknown;
 
       for (const model of multimodalModels) {
@@ -135,11 +297,13 @@ async function startServer() {
             },
             config: {
               systemInstruction:
-                'You are a strict, low-latency real-time bilingual subtitle engine. Output valid JSON matching the schema. Only output speech that is clearly heard in the audio; return segments: [] whenever there is no audible human speech.',
+                'You are a strict, low-latency real-time bilingual subtitle engine. Output valid JSON matching the schema. Transcribe heardText faithfully first, then translate. Return segments: [] whenever there is no clear human speech.',
               responseMimeType: 'application/json',
               responseSchema: segmentSchema,
               ...(model === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                : model === 'gemini-2.5-flash'
+                ? { temperature: 0, thinkingConfig: { thinkingBudget: 0 } }
                 : { temperature: 0 }),
             },
           });
@@ -160,7 +324,7 @@ async function startServer() {
 
       const parsed = JSON.parse(rawText || '{}') as {
         detectedLanguage?: string;
-        segments?: Array<{ timestamp?: string; spanish?: string; persian?: string }>;
+        segments?: Array<{ timestamp?: string; heardText?: string; spanish?: string; persian?: string }>;
       };
 
       const detectedLang = (parsed.detectedLanguage || 'نامشخص').trim();
@@ -172,10 +336,12 @@ async function startServer() {
             .map((seg, index) => ({
               id: `seg-${Date.now()}-${index}`,
               timestamp: seg.timestamp || `00:${String(index * 4).padStart(2, '0')}`,
+              heardText: (seg.heardText || '').trim(),
               spanish: (seg.spanish || '').trim(),
               persian: (seg.persian || '').trim(),
             }))
-            .filter((seg) => seg.spanish && seg.persian);
+            .filter((seg) => seg.spanish && seg.persian && seg.heardText.length >= 1)
+            .map(({ id, timestamp, spanish, persian }) => ({ id, timestamp, spanish, persian }));
 
       res.json({
         detectedLanguage: segments.length === 0 ? 'بدون گفتار' : detectedLang,

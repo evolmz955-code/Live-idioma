@@ -1,6 +1,7 @@
 package com.floatinglingua.app
 
 import android.util.Base64
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -13,7 +14,8 @@ import java.util.concurrent.TimeUnit
 data class BilingualCaption(
     val detectedLanguage: String,
     val spanish: String,
-    val persian: String
+    val persian: String,
+    val heardText: String = ""
 )
 
 sealed class TranslationOutcome {
@@ -42,13 +44,13 @@ class GeminiTranslatorClient(
     private val wordCache = ConcurrentHashMap<String, WordMeaningInfo>()
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .build()
 
-    // gemini-2.5-flash پشتیبانی پایدار از صوت روی کلیدهای استاندارد Google AI Studio دارد
-    private val modelOrder = listOf("gemini-2.5-flash", "gemini-3.1-flash-lite", "gemini-4-hydrogen")
+    private val modelOrder = listOf("gemini-4-hydrogen", "gemini-2.5-flash", "gemini-3.1-flash-lite")
 
     fun checkBackendHealth(rawUrl: String): Pair<Boolean, String> {
         val baseUrl = rawUrl.trim().trim('"', '\'').trimEnd('/')
@@ -89,7 +91,8 @@ class GeminiTranslatorClient(
     fun transcribeAndTranslate(
         audioBytes: ByteArray,
         mimeType: String = "audio/wav",
-        previousContext: String = ""
+        previousContext: String = "",
+        preferLiveEndpoint: Boolean = false
     ): TranslationOutcome {
         if (audioBytes.size > 14 * 1024 * 1024) {
             return TranslationOutcome.Error("حجم فایل صوتی باید کمتر از ۱۴ مگابایت باشد")
@@ -116,7 +119,7 @@ class GeminiTranslatorClient(
 
         var backendError: String? = null
         if (cleanBackendUrl.startsWith("http://") || cleanBackendUrl.startsWith("https://")) {
-            when (val proxyResult = transcribeViaBackend(cleanBackendUrl, base64Audio, normalizedMime, previousContext)) {
+            when (val proxyResult = transcribeViaBackend(cleanBackendUrl, base64Audio, normalizedMime, previousContext, preferLiveEndpoint)) {
                 is TranslationOutcome.Success -> return proxyResult
                 is TranslationOutcome.NoSpeech -> return TranslationOutcome.NoSpeech
                 is TranslationOutcome.Error -> backendError = proxyResult.message
@@ -131,16 +134,17 @@ class GeminiTranslatorClient(
         }
 
         val contextNote = if (previousContext.isNotBlank()) {
-            "\nPrevious caption already displayed (do NOT repeat it, only output NEW words spoken after it): \"$previousContext\""
+            "\nOverlap context already shown (skip repeated prefix words if already covered, output only new words): \"$previousContext\""
         } else ""
 
         val prompt = """
-            Listen to this short audio clip from a video in ANY spoken language.
-            STRICT ANTI-HALLUCINATION RULE: Only transcribe and translate CLEAR, AUDIBLE human speech.
-            If there is only silence, music, background noise, or unclear/unintelligible sounds, return:
-            {"hasSpeech": false, "detectedLanguage": "بدون گفتار", "spanish": "", "persian": ""}
-            NEVER invent greetings, filler phrases, or imaginary dialogue.
-            Otherwise return JSON: {"hasSpeech": true, "detectedLanguage": "<language name in Persian>", "spanish": "<concise natural Spanish>", "persian": "<concise fluent Persian>"}.$contextNote
+            Listen carefully to this short video audio clip in ANY spoken language.
+            STRICT ACCURACY & ANTI-HALLUCINATION RULES:
+            1. First write ONLY the exact human speech words you clearly hear in "heardText" (in the original language). NEVER guess or invent greetings/filler.
+            2. If there is only silence, background music, sound effects, noise, or unintelligible mumble, return:
+            {"hasSpeech": false, "heardText": "", "detectedLanguage": "بدون گفتار", "spanish": "", "persian": ""}
+            3. If clear human speech is heard, translate ONLY heardText accurately into concise Spanish (es-ES) and fluent Persian:
+            {"hasSpeech": true, "heardText": "<exact words heard>", "detectedLanguage": "<language name in Persian>", "spanish": "<concise natural Spanish>", "persian": "<concise fluent Persian>"}.$contextNote
         """.trimIndent()
 
         var lastError = backendError ?: "خطا در ارتباط با هوش مصنوعی"
@@ -163,7 +167,7 @@ class GeminiTranslatorClient(
                         put("temperature", 0.0)
                         put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                     } else if (model == "gemini-4-hydrogen") {
-                        put("thinkingConfig", JSONObject().put("thinkingLevel", "LOW"))
+                        put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
                     } else {
                         put("temperature", 0.0)
                     }
@@ -240,11 +244,12 @@ class GeminiTranslatorClient(
                     }
                     val parsed = JSONObject(jsonBody)
                     val hasSpeech = parsed.optBoolean("hasSpeech", true)
+                    val heardText = parsed.optString("heardText", "").trim()
                     val detected = parsed.optString("detectedLanguage", "خودکار").trim()
                     val spanish = parsed.optString("spanish", "").trim()
                     val persian = parsed.optString("persian", "").trim()
 
-                    if (!hasSpeech || detected.contains("بدون گفتار") || spanish.isBlank() || persian.isBlank()) {
+                    if (!hasSpeech || detected.contains("بدون گفتار") || heardText.length < 2 || spanish.isBlank() || persian.isBlank()) {
                         return TranslationOutcome.NoSpeech
                     }
 
@@ -252,7 +257,8 @@ class GeminiTranslatorClient(
                         BilingualCaption(
                             detectedLanguage = detected,
                             spanish = spanish,
-                            persian = persian
+                            persian = persian,
+                            heardText = heardText
                         )
                     )
                 }
@@ -267,8 +273,55 @@ class GeminiTranslatorClient(
         baseUrl: String,
         base64Audio: String,
         mimeType: String,
-        previousContext: String
+        previousContext: String,
+        preferLiveEndpoint: Boolean
     ): TranslationOutcome {
+        if (preferLiveEndpoint) {
+            val livePayload = JSONObject().apply {
+                put("audioBase64", base64Audio)
+                put("mimeType", mimeType)
+                put("sourceHint", "AndroidLive")
+                if (previousContext.isNotBlank()) {
+                    put("previousTranscript", previousContext)
+                }
+            }
+            val liveReq = Request.Builder()
+                .url("$baseUrl/api/live-caption")
+                .post(livePayload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            try {
+                client.newCall(liveReq).execute().use { response ->
+                    val raw = response.body?.string() ?: ""
+                    val contentType = response.header("Content-Type") ?: ""
+                    if (response.code == 404) {
+                        // اگر سرور قدیمی‌تر باشد به مسیر transcribe-translate می‌رود
+                    } else if (contentType.contains("text/html", ignoreCase = true) || raw.trimStart().startsWith("<")) {
+                        return TranslationOutcome.Error(
+                            "لینک سرور عمومی نیست یا هنوز Deploy نشده است (${response.code})"
+                        )
+                    } else if (response.isSuccessful) {
+                        val json = JSONObject(raw)
+                        val hasSpeech = json.optBoolean("hasSpeech", false)
+                        val heard = json.optString("heardText", "").trim()
+                        val detected = json.optString("detectedLanguage", "خودکار").trim()
+                        val es = json.optString("spanish", "").trim()
+                        val fa = json.optString("persian", "").trim()
+                        return if (!hasSpeech || detected.contains("بدون گفتار") || heard.length < 2 || es.isBlank() || fa.isBlank()) {
+                            TranslationOutcome.NoSpeech
+                        } else {
+                            TranslationOutcome.Success(BilingualCaption(detected, es, fa, heard))
+                        }
+                    } else {
+                        val serverErr = try { JSONObject(raw).optString("error", "") } catch (_: Exception) { "" }
+                        return TranslationOutcome.Error(serverErr.ifBlank { "خطای سرور ترجمه (${response.code})" })
+                    }
+                }
+            } catch (_: Exception) {
+                return TranslationOutcome.Error("اتصال به سرور برنامه برقرار نشد")
+            }
+        }
+
         val payload = JSONObject().apply {
             put("audioBase64", base64Audio)
             put("mimeType", mimeType)

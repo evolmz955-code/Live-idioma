@@ -58,7 +58,7 @@ export const AndroidApkBuilderView: React.FC<AndroidApkBuilderViewProps> = ({
       a.href = url;
       a.download = 'live-idioma-Android-Kotlin.zip';
       a.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
       onCopyNotification('پروژه کامل اندروید استودیو دانلود شد');
     } finally {
       setDownloading(false);
@@ -126,7 +126,7 @@ export const AndroidApkBuilderView: React.FC<AndroidApkBuilderViewProps> = ({
             </div>
             <p className="mt-2 text-xs leading-6 text-slate-300">
               با <span className="font-mono-code">AudioPlaybackCaptureConfiguration</span> صدای داخلی ویدیو در
-              قطعات ۴.۵ ثانیه‌ای به Gemini ارسال و همزمان کپی، ذخیره و روخوانی می‌شود.
+              قطعات ۱.۵ ثانیه‌ای به Gemini ارسال و همزمان کپی، ذخیره و روخوانی می‌شود.
             </p>
           </div>
         </div>
