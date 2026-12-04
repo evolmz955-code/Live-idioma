@@ -3,6 +3,7 @@ package com.floatinglingua.app
 import android.content.Context
 import android.media.AudioAttributes
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import java.util.Locale
 
@@ -11,6 +12,14 @@ class TtsSpeaker(context: Context) : TextToSpeech.OnInitListener {
     private var ready = false
     private var speechRate = 0.85f
     private var lockedCastilianVoice: Voice? = null
+    private var queuedSentences: List<String> = emptyList()
+    private var currentIndex = 0
+    private var activeSessionId = 0L
+    private var activeTag: String? = null
+    @Volatile
+    private var paused = false
+    @Volatile
+    private var speaking = false
 
     override fun onInit(status: Int) {
         ready = (status == TextToSpeech.SUCCESS)
@@ -29,6 +38,25 @@ class TtsSpeaker(context: Context) : TextToSpeech.OnInitListener {
                 ?: tts.voices?.firstOrNull { it.locale == spainLocale }
             lockedCastilianVoice?.let { tts.voice = it }
             tts.setSpeechRate(speechRate)
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    val expectedPrefix = "es_castilian_${activeSessionId}_"
+                    if (utteranceId == null || !utteranceId.startsWith(expectedPrefix) || paused) return
+                    currentIndex++
+                    if (currentIndex < queuedSentences.size) {
+                        speakCurrentChunk()
+                    } else {
+                        speaking = false
+                        paused = false
+                        activeTag = null
+                    }
+                }
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    speaking = false
+                }
+            })
         }
     }
 
@@ -39,15 +67,58 @@ class TtsSpeaker(context: Context) : TextToSpeech.OnInitListener {
         }
     }
 
-    fun speakSpanish(text: String) {
+    fun speakSpanish(text: String, tag: String? = null) {
         if (!ready) return
+        val chunks = text.split(Regex("(?<=[.!?\\n])\\s+|\\n+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (chunks.isEmpty()) return
+
+        activeSessionId++
+        queuedSentences = chunks
+        currentIndex = 0
+        activeTag = tag
+        paused = false
+        speaking = true
+        speakCurrentChunk()
+    }
+
+    private fun speakCurrentChunk() {
+        val chunk = queuedSentences.getOrNull(currentIndex) ?: return
         lockedCastilianVoice?.let { tts.voice = it }
         tts.language = Locale("es", "ES")
         tts.setSpeechRate(speechRate)
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "es_castilian_single_voice")
+        val uttId = "es_castilian_${activeSessionId}_$currentIndex"
+        tts.speak(chunk, TextToSpeech.QUEUE_FLUSH, null, uttId)
+    }
+
+    fun isTagActive(tag: String): Boolean = speaking && activeTag == tag
+
+    fun isTagPaused(tag: String): Boolean = speaking && paused && activeTag == tag
+
+    fun togglePause(): Boolean {
+        if (!speaking || queuedSentences.isEmpty()) return false
+        if (!paused) {
+            paused = true
+            tts.stop()
+        } else {
+            paused = false
+            currentIndex = currentIndex.coerceIn(0, queuedSentences.lastIndex)
+            speakCurrentChunk()
+        }
+        return paused
+    }
+
+    fun stop() {
+        activeSessionId++
+        speaking = false
+        paused = false
+        activeTag = null
+        tts.stop()
     }
 
     fun shutdown() {
+        activeSessionId++
         tts.stop()
         tts.shutdown()
     }

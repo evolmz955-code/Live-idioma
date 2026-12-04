@@ -161,7 +161,9 @@ export default function App() {
             onCopyNotification={showToast}
             ttsLoadingKey={tts.loadingKey}
             ttsActiveKey={tts.activeKey}
+            ttsPausedKey={tts.pausedKey}
             onSpeak={tts.speak}
+            onTogglePauseTts={tts.togglePause}
           />
         )}
 

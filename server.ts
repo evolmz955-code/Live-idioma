@@ -1,9 +1,16 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Modality, ThinkingLevel, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WebSocketServer, type RawData, WebSocket } from 'ws';
+import {
+  extractStreamingSegment,
+  INITIAL_TURN_STATE,
+  normalizeLanguageLabel,
+  type TurnSegmentState,
+} from './src/utils/liveStreamUtils.ts';
 import { concatAudioChunks, splitTtsTextChunks } from './src/utils/ttsUtils.ts';
 
 dotenv.config();
@@ -27,6 +34,143 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function getLiveGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured in the server environment.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+interface BilingualPair {
+  detectedLanguage: string;
+  spanish: string;
+  persian: string;
+}
+
+const textTranslationCache = new Map<string, BilingualPair>();
+let geminiTextCooldownUntil = 0;
+
+async function translateViaGoogleWeb(text: string): Promise<BilingualPair | null> {
+  try {
+    const [esRes, faRes] = await Promise.all([
+      fetch(
+        `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=es&dt=t&q=${encodeURIComponent(text)}`,
+        { signal: AbortSignal.timeout(4500) }
+      ),
+      fetch(
+        `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=fa&dt=t&q=${encodeURIComponent(text)}`,
+        { signal: AbortSignal.timeout(4500) }
+      ),
+    ]);
+    if (!esRes.ok || !faRes.ok) return null;
+    const esJson = (await esRes.json()) as [Array<[string]> | undefined, unknown, string | undefined];
+    const faJson = (await faRes.json()) as [Array<[string]> | undefined, unknown, string | undefined];
+    const spanish = (esJson?.[0] ?? []).map((p) => p?.[0] || '').join('').trim();
+    const persian = (faJson?.[0] ?? []).map((p) => p?.[0] || '').join('').trim();
+    const detectedLanguage = normalizeLanguageLabel(esJson?.[2] || faJson?.[2]);
+    if (!spanish || !persian) return null;
+    return { detectedLanguage, spanish, persian };
+  } catch {
+    return null;
+  }
+}
+
+async function translateBilingualText(text: string, previousContext = ''): Promise<BilingualPair | null> {
+  const cleanText = text.trim();
+  if (!cleanText) return null;
+
+  const cacheKey = cleanText.toLowerCase();
+  const cached = textTranslationCache.get(cacheKey);
+  if (cached) return cached;
+
+  const now = Date.now();
+  if (now >= geminiTextCooldownUntil && process.env.GEMINI_API_KEY) {
+    try {
+      const ai = getGeminiClient();
+      const schema = {
+        type: Type.OBJECT,
+        properties: {
+          detectedLanguage: {
+            type: Type.STRING,
+            description: 'Spoken language name in Persian (e.g. انگلیسی, ژاپنی, فرانسوی, عربی, اسپانیایی).',
+          },
+          spanish: {
+            type: Type.STRING,
+            description: 'Accurate, natural Spanish (es-ES) translation.',
+          },
+          persian: {
+            type: Type.STRING,
+            description: 'Accurate, fluent Persian translation.',
+          },
+        },
+        required: ['detectedLanguage', 'spanish', 'persian'],
+      };
+
+      const prompt = [
+        `Translate this exact spoken sentence accurately into natural Spanish (es-ES) and fluent Persian: "${cleanText}"`,
+        previousContext ? `Previous sentence for context only (do not repeat it): "${previousContext.slice(-80)}"` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are a fast, exact translator. Return valid JSON with detectedLanguage (Persian name), spanish (es-ES), and persian.',
+          responseMimeType: 'application/json',
+          responseSchema: schema,
+          temperature: 0,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as Partial<BilingualPair>;
+      const spanish = (parsed.spanish || '').trim();
+      const persian = (parsed.persian || '').trim();
+      if (spanish && persian) {
+        const result: BilingualPair = {
+          detectedLanguage: normalizeLanguageLabel(parsed.detectedLanguage),
+          spanish,
+          persian,
+        };
+        if (textTranslationCache.size > 300) {
+          const oldest = textTranslationCache.keys().next().value;
+          if (oldest) textTranslationCache.delete(oldest);
+        }
+        textTranslationCache.set(cacheKey, result);
+        return result;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+        geminiTextCooldownUntil = Date.now() + 20_000;
+      }
+      console.warn('[/ws/live-translate] Gemini text translate fallback:', msg);
+    }
+  }
+
+  const webFallback = await translateViaGoogleWeb(cleanText);
+  if (webFallback) {
+    if (textTranslationCache.size > 300) {
+      const oldest = textTranslationCache.keys().next().value;
+      if (oldest) textTranslationCache.delete(oldest);
+    }
+    textTranslationCache.set(cacheKey, webFallback);
+  }
+  return webFallback;
 }
 
 async function startServer() {
@@ -140,10 +284,11 @@ async function startServer() {
           if (rawText) break;
         } catch (modelErr) {
           lastErr = modelErr;
-          console.warn(
-            `[/api/live-caption] model ${model} failed:`,
-            modelErr instanceof Error ? modelErr.message : modelErr
-          );
+          const msg = modelErr instanceof Error ? modelErr.message : String(modelErr);
+          console.warn(`[/api/live-caption] model ${model} failed:`, msg);
+          if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+            break;
+          }
         }
       }
 
@@ -587,8 +732,171 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`live idioma server listening on http://0.0.0.0:${PORT}`);
+  });
+
+  const wss = new WebSocketServer({ server, path: '/ws/live-translate' });
+
+  wss.on('connection', async (clientWs: WebSocket) => {
+    let clientClosed = false;
+    let isPaused = false;
+    let turnState: TurnSegmentState = INITIAL_TURN_STATE;
+    let lastTranslatedText = '';
+    let clearEpoch = 0;
+    let seqOut = 0;
+    let translationQueue = Promise.resolve();
+    let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+    let reconnecting = false;
+
+    const sendClient = (payload: Record<string, unknown>) => {
+      if (!clientClosed && clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    const handleTranscriptChunk = (rawText: string, isFinal: boolean) => {
+      if (isPaused || clientClosed) return;
+      const extracted = extractStreamingSegment(rawText, turnState, isFinal);
+      turnState = extracted.nextState;
+
+      if (extracted.interimPreview) {
+        sendClient({ type: 'interim', text: extracted.interimPreview });
+      }
+
+      const targetText = extracted.toTranslate;
+      if (targetText && targetText.toLowerCase() !== lastTranslatedText.toLowerCase()) {
+        const prevCtx = lastTranslatedText;
+        const queuedEpoch = clearEpoch;
+        lastTranslatedText = targetText;
+        translationQueue = translationQueue.then(async () => {
+          if (clientClosed || isPaused || queuedEpoch !== clearEpoch) return;
+          const translated = await translateBilingualText(targetText, prevCtx);
+          if (translated && !clientClosed && !isPaused && queuedEpoch === clearEpoch) {
+            sendClient({
+              type: 'caption',
+              seq: ++seqOut,
+              detectedLanguage: translated.detectedLanguage,
+              spanish: translated.spanish,
+              persian: translated.persian,
+              heardText: targetText,
+            });
+          }
+        });
+      }
+    };
+
+    const connectUpstream = async () => {
+      if (clientClosed || reconnecting) return;
+      reconnecting = true;
+      try {
+        const aiLive = getLiveGeminiClient();
+        const session = await aiLive.live.connect({
+          model: 'gemini-3.5-transcribe-live',
+          config: {
+            responseModalities: [Modality.TEXT],
+            inputAudioTranscription: {
+              languageCodes: [],
+            },
+          },
+          callbacks: {
+            onmessage: (message) => {
+              const content = message.serverContent;
+              if (content?.interimInputTranscription?.text) {
+                handleTranscriptChunk(content.interimInputTranscription.text, false);
+              }
+              if (content?.inputTranscription?.text) {
+                handleTranscriptChunk(content.inputTranscription.text, true);
+              }
+            },
+            onerror: (err) => {
+              console.warn('[/ws/live-translate] upstream error:', err?.message || err);
+            },
+            onclose: () => {
+              liveSession = null;
+              if (!clientClosed) {
+                setTimeout(() => {
+                  void connectUpstream();
+                }, 450);
+              }
+            },
+          },
+        });
+        if (clientClosed) {
+          session.close();
+          return;
+        }
+        liveSession = session;
+        sendClient({ type: 'ready' });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'اتصال به موتور گفتار زنده برقرار نشد';
+        console.error('[/ws/live-translate] connectUpstream failed:', msg);
+        sendClient({ type: 'error', message: msg });
+      } finally {
+        reconnecting = false;
+      }
+    };
+
+    void connectUpstream();
+
+    clientWs.on('message', (raw: RawData, isBinary: boolean) => {
+      if (clientClosed) return;
+      if (isBinary) {
+        if (isPaused || !liveSession) return;
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+        if (buf.byteLength === 0) return;
+        try {
+          liveSession.sendRealtimeInput({
+            audio: {
+              data: buf.toString('base64'),
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+        } catch {
+          // Session may be reconnecting
+        }
+        return;
+      }
+
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          data?: string;
+          paused?: boolean;
+        };
+        if (msg.type === 'ping') {
+          sendClient({ type: 'pong' });
+        } else if (msg.type === 'pause') {
+          isPaused = Boolean(msg.paused);
+          if (isPaused) {
+            turnState = INITIAL_TURN_STATE;
+          }
+        } else if (msg.type === 'clear') {
+          clearEpoch++;
+          turnState = INITIAL_TURN_STATE;
+          lastTranslatedText = '';
+        } else if (msg.type === 'audio' && msg.data && !isPaused && liveSession) {
+          liveSession.sendRealtimeInput({
+            audio: {
+              data: msg.data,
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+        }
+      } catch {
+        // Ignore malformed control frames
+      }
+    });
+
+    clientWs.on('close', () => {
+      clientClosed = true;
+      try {
+        liveSession?.close();
+      } catch {
+        // Ignore close error
+      }
+      liveSession = null;
+    });
   });
 }
 

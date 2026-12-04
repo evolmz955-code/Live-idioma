@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Base64
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -46,7 +47,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.WebSocket
+import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -75,9 +79,12 @@ class FloatingTranslatorService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var producerJob: Job? = null
     private var consumerJob: Job? = null
+    @Volatile
+    private var liveWebSocket: WebSocket? = null
     private var mediaProjection: MediaProjection? = null
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
+            closeLiveSocket()
             producerJob?.cancel()
             consumerJob?.cancel()
             mediaProjection = null
@@ -304,6 +311,15 @@ class FloatingTranslatorService : Service() {
         windowManager.addView(overlayView, layoutParams)
     }
 
+    private fun closeLiveSocket() {
+        val ws = liveWebSocket
+        liveWebSocket = null
+        try {
+            ws?.close(1000, "closed")
+        } catch (_: Exception) {
+        }
+    }
+
     private fun clearCaptions() {
         clearEpoch++
         spanishHistory.clear()
@@ -314,6 +330,10 @@ class FloatingTranslatorService : Service() {
         tvSpanish.text = ""
         tvPersian.text = ""
         tvDetectedLang.text = "متن پاک شد • در حال گوش دادن..."
+        try {
+            liveWebSocket?.send("""{"type":"clear"}""")
+        } catch (_: Exception) {
+        }
         Toast.makeText(this, "متن‌های پنجره پاک شد", Toast.LENGTH_SHORT).show()
     }
 
@@ -326,6 +346,14 @@ class FloatingTranslatorService : Service() {
         } else {
             btnPause.setImageResource(R.drawable.ic_simple_pause)
             tvDetectedLang.text = lastDetectedLanguage
+        }
+        try {
+            val payload = JSONObject().apply {
+                put("type", "pause")
+                put("paused", isTranslationPaused)
+            }.toString()
+            liveWebSocket?.send(payload)
+        } catch (_: Exception) {
         }
     }
 
@@ -489,21 +517,60 @@ class FloatingTranslatorService : Service() {
         windowManager.updateViewLayout(overlayView, layoutParams)
     }
 
+    private fun appendCaptionToOverlay(
+        caption: BilingualCaption,
+        epochAtCapture: Long,
+        captureHelper: AudioCaptureHelper
+    ) {
+        val newEs = caption.spanish.trim()
+        val newFa = caption.persian.trim()
+        if (newEs.isBlank() || newFa.isBlank() || isTranslationPaused || epochAtCapture != clearEpoch) return
+
+        serviceScope.launch(Dispatchers.Main) {
+            if (isTranslationPaused || epochAtCapture != clearEpoch) return@launch
+            val normNew = newEs.lowercase()
+                .replace(Regex("[^\\p{L}\\p{N}\\s]"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            val lastNorm = spanishHistory.lastOrNull()
+                ?.lowercase()
+                ?.replace(Regex("[^\\p{L}\\p{N}\\s]"), "")
+                ?.replace(Regex("\\s+"), " ")
+                ?.trim()
+                ?: ""
+            if (normNew.isEmpty() || normNew == lastNorm) return@launch
+
+            val anchor = caption.heardText.ifBlank { newEs }
+            lastContextLine = anchor.lines().lastOrNull()?.take(60) ?: anchor.take(60)
+
+            spanishHistory.add(newEs)
+            persianHistory.add(newFa)
+            if (spanishHistory.size > 40) spanishHistory.removeAt(0)
+            if (persianHistory.size > 40) persianHistory.removeAt(0)
+
+            latestSpanish = spanishHistory.joinToString("\n")
+            latestPersian = persianHistory.joinToString("\n")
+
+            val visibleEs = spanishHistory.takeLast(10).joinToString("\n")
+            val visibleFa = persianHistory.takeLast(10).joinToString("\n")
+            val headphoneSuffix =
+                if (captureHelper.isHeadphoneConnected() && activeAudioSourceMode != "mic") " • هدفون" else ""
+            lastDetectedLanguage = caption.detectedLanguage + headphoneSuffix
+            tvDetectedLang.text = lastDetectedLanguage
+            tvSpanish.text = visibleEs
+            tvPersian.text = visibleFa
+            captionScroll.post {
+                captionScroll.fullScroll(View.FOCUS_DOWN)
+            }
+        }
+    }
+
     private fun startLiveAudioTranslationLoop() {
         val projection = mediaProjection
         if (activeAudioSourceMode != "mic" && projection == null) return
 
         val captureHelper = AudioCaptureHelper(this, projection)
-        val seqCounter = AtomicLong(0L)
-        val droppedSeqs = ConcurrentHashMap.newKeySet<Long>()
-        val audioChannel = Channel<Pair<Long, CapturedAudioChunk>>(
-            capacity = 6,
-            onBufferOverflow = BufferOverflow.DROP_OLDEST,
-            onUndeliveredElement = { (droppedSeq, _) ->
-                droppedSeqs.add(droppedSeq)
-            }
-        )
-
+        closeLiveSocket()
         producerJob?.cancel()
         consumerJob?.cancel()
 
@@ -517,7 +584,199 @@ class FloatingTranslatorService : Service() {
             tvDetectedLang.text = initialLabel
         }
 
-        // Producer: ضبط پیوسته و سریع با قطعات ۱۱۵۰ میلی‌ثانیه‌ای و هم‌پوشانی ۲۵۰ میلی‌ثانیه‌ای
+        if (geminiClient.hasBackendUrl()) {
+            consumerJob = serviceScope.launch(Dispatchers.IO) {
+                val shouldFallBackToRest = runWebSocketLiveLoop(captureHelper, initialLabel)
+                if (isActive && shouldFallBackToRest && (activeAudioSourceMode == "mic" || mediaProjection != null)) {
+                    startAdaptiveRestLoop(captureHelper)
+                }
+            }
+        } else {
+            startAdaptiveRestLoop(captureHelper)
+        }
+    }
+
+    private suspend fun runWebSocketLiveLoop(
+        captureHelper: AudioCaptureHelper,
+        initialLabel: String
+    ): Boolean {
+        val wsSessionActive = AtomicBoolean(true)
+        var everConnected = false
+        var reconnectAttempts = 0
+
+        while (coroutineScopeIsActive() && (activeAudioSourceMode == "mic" || mediaProjection != null)) {
+            val wsReady = AtomicBoolean(false)
+            val wsClosed = AtomicBoolean(false)
+            val failedBeforeReady = AtomicBoolean(false)
+            val openTimeMs = System.currentTimeMillis()
+
+            val socket = geminiClient.openLiveTranslateSocket(object : GeminiTranslatorClient.LiveStreamListener {
+                override fun onReady() {
+                    wsReady.set(true)
+                    everConnected = true
+                    reconnectAttempts = 0
+                    if (isTranslationPaused) {
+                        try {
+                            liveWebSocket?.send("""{"type":"pause","paused":true}""")
+                        } catch (_: Exception) {
+                        }
+                    } else {
+                        serviceScope.launch(Dispatchers.Main) {
+                            lastDetectedLanguage = "$initialLabel ⚡"
+                            tvDetectedLang.text = lastDetectedLanguage
+                        }
+                    }
+                }
+
+                override fun onInterim(text: String) {
+                    if (isTranslationPaused) return
+                    val clean = text.trim()
+                    if (clean.isEmpty()) return
+                    val snippet = if (clean.length > 52) "…" + clean.takeLast(50) else clean
+                    serviceScope.launch(Dispatchers.Main) {
+                        if (!isTranslationPaused) {
+                            tvDetectedLang.text = "شنوایی زنده: $snippet"
+                        }
+                    }
+                }
+
+                override fun onCaption(caption: BilingualCaption) {
+                    appendCaptionToOverlay(caption, clearEpoch, captureHelper)
+                }
+
+                override fun onError(message: String) {
+                    if (!wsReady.get()) {
+                        failedBeforeReady.set(true)
+                    } else {
+                        serviceScope.launch(Dispatchers.Main) {
+                            tvDetectedLang.text = message
+                        }
+                    }
+                }
+
+                override fun onClosed(isError: Boolean) {
+                    if (!wsReady.get()) {
+                        failedBeforeReady.set(true)
+                    }
+                    wsClosed.set(true)
+                }
+            })
+
+            if (socket == null) {
+                return true
+            }
+            liveWebSocket = socket
+
+            // صبر کوتاه برای آماده شدن WebSocket (حداکثر ۳ ثانیه)
+            while (!wsReady.get() && !wsClosed.get() && (System.currentTimeMillis() - openTimeMs) < 3200L) {
+                delay(40L)
+            }
+
+            if (!wsReady.get()) {
+                closeLiveSocket()
+                if (!everConnected || failedBeforeReady.get()) {
+                    // اگر سرور هنوز قدیمی است یا پورت WebSocket باز نیست، به حالت REST امن سوییچ کن
+                    return true
+                }
+                reconnectAttempts++
+                if (reconnectAttempts >= 3) return true
+                delay(1200L)
+                continue
+            }
+
+            wsSessionActive.set(true)
+            producerJob?.cancel()
+            producerJob = serviceScope.launch(Dispatchers.IO) {
+                var digitalSilenceCount = 0
+                var trailingSilenceBudget = 0
+                var lastPingAt = System.currentTimeMillis()
+                val useMic = activeAudioSourceMode == "mic"
+
+                captureHelper.streamRawPcm16Frames(
+                    frameDurationMs = 160L,
+                    useMic = useMic,
+                    shouldContinue = {
+                        isActive && wsSessionActive.get() && !wsClosed.get() &&
+                            ((useMic && activeAudioSourceMode == "mic") || (!useMic && activeAudioSourceMode != "mic"))
+                    },
+                    isPaused = { isTranslationPaused },
+                    onFrame = { pcm16k, isActiveSpeech, isDigitalSilence ->
+                        if (isTranslationPaused || wsClosed.get()) return@streamRawPcm16Frames
+                        if (!useMic && isDigitalSilence && captureHelper.isMediaAudioPlaying()) {
+                            digitalSilenceCount++
+                            if (digitalSilenceCount == 12) {
+                                val hint = if (captureHelper.isHeadphoneConnected()) {
+                                    "صدای داخلی در هدفون مسدود شد • حالت میکروفون را بزنید"
+                                } else {
+                                    "این اپ اجازه ضبط داخلی نداد • حالت میکروفون را تست کنید"
+                                }
+                                serviceScope.launch(Dispatchers.Main) {
+                                    tvDetectedLang.text = hint
+                                }
+                            }
+                            return@streamRawPcm16Frames
+                        }
+                        digitalSilenceCount = 0
+
+                        val shouldSend = if (isActiveSpeech) {
+                            trailingSilenceBudget = 8 // ~1.3 ثانیه سکوت انتهایی برای پایان خودکار جمله در Live VAD
+                            true
+                        } else if (trailingSilenceBudget > 0) {
+                            trailingSilenceBudget--
+                            true
+                        } else {
+                            false
+                        }
+
+                        if (shouldSend) {
+                            val b64 = Base64.encodeToString(pcm16k, Base64.NO_WRAP)
+                            val payload = JSONObject().apply {
+                                put("type", "audio")
+                                put("data", b64)
+                            }.toString()
+                            try {
+                                liveWebSocket?.send(payload)
+                            } catch (_: Exception) {
+                            }
+                        } else {
+                            val now = System.currentTimeMillis()
+                            if (now - lastPingAt >= 15000L) {
+                                lastPingAt = now
+                                try {
+                                    liveWebSocket?.send("""{"type":"ping"}""")
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+
+            while (!wsClosed.get() && coroutineScopeIsActive()) {
+                delay(180L)
+            }
+            wsSessionActive.set(false)
+            producerJob?.cancel()
+            closeLiveSocket()
+
+            if (!everConnected) {
+                return true
+            }
+            delay(1000L)
+        }
+        return false
+    }
+
+    private suspend fun coroutineScopeIsActive(): Boolean = withContext(Dispatchers.IO) { isActive }
+
+    private fun startAdaptiveRestLoop(captureHelper: AudioCaptureHelper) {
+        val seqCounter = AtomicLong(0L)
+        val audioChannel = Channel<Pair<Long, CapturedAudioChunk>>(
+            capacity = 2,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST
+        )
+
+        producerJob?.cancel()
         producerJob = serviceScope.launch(Dispatchers.IO) {
             var digitalSilenceCount = 0
             val onChunk: (CapturedAudioChunk) -> Unit = { chunk ->
@@ -525,7 +784,7 @@ class FloatingTranslatorService : Service() {
                     val hasSpeechEnergy = chunk.isLikelySpeech && (chunk.rms >= 42.0 || chunk.peak >= 220)
                     if (chunk.isDigitalSilence && captureHelper.isMediaAudioPlaying()) {
                         digitalSilenceCount++
-                        if (digitalSilenceCount >= 3) {
+                        if (digitalSilenceCount >= 2) {
                             val hint = if (captureHelper.isHeadphoneConnected()) {
                                 "صدای داخلی در هدفون مسدود شد • حالت میکروفون را بزنید"
                             } else {
@@ -547,16 +806,16 @@ class FloatingTranslatorService : Service() {
 
             if (activeAudioSourceMode == "mic") {
                 captureHelper.streamMicCaptureChunks(
-                    chunkDurationMs = 1150L,
-                    overlapMs = 250L,
+                    chunkDurationMs = 2600L,
+                    overlapMs = 350L,
                     shouldContinue = { isActive && activeAudioSourceMode == "mic" },
                     isPaused = { isTranslationPaused },
                     onChunk = onChunk
                 )
             } else {
                 captureHelper.streamPlaybackCaptureChunks(
-                    chunkDurationMs = 1150L,
-                    overlapMs = 250L,
+                    chunkDurationMs = 2600L,
+                    overlapMs = 350L,
                     shouldContinue = { isActive && activeAudioSourceMode != "mic" },
                     isPaused = { isTranslationPaused },
                     onChunk = onChunk
@@ -565,114 +824,51 @@ class FloatingTranslatorService : Service() {
             audioChannel.close()
         }
 
-        // Consumer: ۲ ورکر موازی با حفظ ترتیب زمانی تا هیچ جمله‌ای حذف نشود و هم‌زمان با ویدیو پیش برود
+        consumerJob?.cancel()
         consumerJob = serviceScope.launch(Dispatchers.IO) {
             lastContextLine = ""
-            val stateMutex = Mutex()
-            val uiMutex = Mutex()
-            val completedOutcomes = mutableMapOf<Long, Pair<Long, TranslationOutcome>>()
-            var nextEmitSeq = 1L
-            var lastEmittedNormEs = ""
-            var lastHandledEpoch = clearEpoch
+            var cooldownUntilMs = 0L
 
-            coroutineScope {
-                repeat(2) {
-                    launch {
-                        for ((seq, chunk) in audioChannel) {
-                            if (!isActive) break
-                            val epochAtStart = clearEpoch
-                            val outcome = if (isTranslationPaused) {
-                                TranslationOutcome.NoSpeech
-                            } else {
-                                val contextSnapshot = stateMutex.withLock { lastContextLine }
-                                geminiClient.transcribeAndTranslate(
-                                    chunk.wavBytes,
-                                    "audio/wav",
-                                    contextSnapshot,
-                                    preferLiveEndpoint = true
-                                )
-                            }
+            for ((_, chunk) in audioChannel) {
+                if (!isActive) break
+                val now = System.currentTimeMillis()
+                if (now < cooldownUntilMs) {
+                    val waitSec = ((cooldownUntilMs - now) / 1000L).coerceAtLeast(1L)
+                    withContext(Dispatchers.Main) {
+                        tvDetectedLang.text = "استراحت کوتاه سهمیه (${waitSec}ثانیه)..."
+                    }
+                    delay((cooldownUntilMs - now).coerceAtMost(4000L))
+                    continue
+                }
 
-                            stateMutex.withLock {
-                                completedOutcomes[seq] = epochAtStart to outcome
-                            }
+                val epochAtStart = clearEpoch
+                val outcome = if (isTranslationPaused) {
+                    TranslationOutcome.NoSpeech
+                } else {
+                    geminiClient.transcribeAndTranslate(
+                        chunk.wavBytes,
+                        "audio/wav",
+                        lastContextLine,
+                        preferLiveEndpoint = true
+                    )
+                }
 
-                            var hadError = false
-                            uiMutex.withLock {
-                                val readyToEmit = mutableListOf<Pair<Long, TranslationOutcome>>()
-                                stateMutex.withLock {
-                                    while (true) {
-                                        if (droppedSeqs.remove(nextEmitSeq)) {
-                                            nextEmitSeq++
-                                            continue
-                                        }
-                                        val nextPair = completedOutcomes.remove(nextEmitSeq) ?: break
-                                        readyToEmit.add(nextPair)
-                                        nextEmitSeq++
-                                    }
-                                }
-
-                                for ((itemEpoch, item) in readyToEmit) {
-                                    if (itemEpoch != clearEpoch) continue
-                                    when (item) {
-                                        is TranslationOutcome.Success -> {
-                                            val result = item.caption
-                                            val newEs = result.spanish.trim()
-                                            val newFa = result.persian.trim()
-                                            if (newEs.isNotBlank() && newFa.isNotBlank() && !isTranslationPaused && itemEpoch == clearEpoch) {
-                                                val normNew = newEs.lowercase().replace(Regex("[^\\p{L}\\p{N}\\s]"), "").replace(Regex("\\s+"), " ").trim()
-                                                val isDuplicate = stateMutex.withLock {
-                                                    if (itemEpoch != lastHandledEpoch) {
-                                                        lastHandledEpoch = itemEpoch
-                                                        lastEmittedNormEs = ""
-                                                    }
-                                                    val dup = normNew.isEmpty() || normNew == lastEmittedNormEs
-                                                    if (!dup) {
-                                                        lastEmittedNormEs = normNew
-                                                        val anchor = result.heardText.ifBlank { newEs }
-                                                        lastContextLine = anchor.lines().lastOrNull()?.take(60) ?: anchor.take(60)
-                                                    }
-                                                    dup
-                                                }
-                                                if (!isDuplicate) {
-                                                    withContext(Dispatchers.Main) {
-                                                        spanishHistory.add(newEs)
-                                                        persianHistory.add(newFa)
-                                                        if (spanishHistory.size > 40) spanishHistory.removeAt(0)
-                                                        if (persianHistory.size > 40) persianHistory.removeAt(0)
-
-                                                        latestSpanish = spanishHistory.joinToString("\n")
-                                                        latestPersian = persianHistory.joinToString("\n")
-
-                                                        val visibleEs = spanishHistory.takeLast(10).joinToString("\n")
-                                                        val visibleFa = persianHistory.takeLast(10).joinToString("\n")
-                                                        val headphoneSuffix = if (captureHelper.isHeadphoneConnected() && activeAudioSourceMode != "mic") " • هدفون" else ""
-                                                        lastDetectedLanguage = result.detectedLanguage + headphoneSuffix
-                                                        tvDetectedLang.text = lastDetectedLanguage
-                                                        tvSpanish.text = visibleEs
-                                                        tvPersian.text = visibleFa
-                                                        captionScroll.post {
-                                                            captionScroll.fullScroll(View.FOCUS_DOWN)
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        is TranslationOutcome.NoSpeech -> {
-                                            // سکوت یا موسیقی بدون گفتار: زیرنویس قبلی دست‌نخورده می‌ماند و توهم تولید نمی‌شود
-                                        }
-                                        is TranslationOutcome.Error -> {
-                                            hadError = true
-                                            withContext(Dispatchers.Main) {
-                                                tvDetectedLang.text = item.message
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if (hadError) {
-                                delay(250L)
-                            }
+                if (epochAtStart != clearEpoch) continue
+                when (outcome) {
+                    is TranslationOutcome.Success -> {
+                        appendCaptionToOverlay(outcome.caption, epochAtStart, captureHelper)
+                    }
+                    is TranslationOutcome.NoSpeech -> {
+                    }
+                    is TranslationOutcome.Error -> {
+                        val msg = outcome.message
+                        withContext(Dispatchers.Main) {
+                            tvDetectedLang.text = msg
+                        }
+                        if (msg.contains("429") || msg.contains("سقف")) {
+                            cooldownUntilMs = System.currentTimeMillis() + 12_000L
+                        } else {
+                            delay(350L)
                         }
                     }
                 }
@@ -736,6 +932,7 @@ class FloatingTranslatorService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
+        closeLiveSocket()
         producerJob?.cancel()
         consumerJob?.cancel()
         serviceScope.cancel()

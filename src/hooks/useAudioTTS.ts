@@ -3,6 +3,7 @@ import { clampSpeechRate } from '../utils/overlayStyleUtils';
 
 export interface TtsState {
   activeKey: string | null;
+  pausedKey: string | null;
   loadingKey: string | null;
   error: string | null;
 }
@@ -25,6 +26,7 @@ function base64ToObjectUrl(base64: string, mimeType: string): string {
 export function useAudioTTS(speechRate: number = 0.85) {
   const [state, setState] = useState<TtsState>({
     activeKey: null,
+    pausedKey: null,
     loadingKey: null,
     error: null,
   });
@@ -33,6 +35,8 @@ export function useAudioTTS(speechRate: number = 0.85) {
   const abortControllerRef = useRef<AbortController | null>(null);
   const cacheRef = useRef<Map<string, CachedAudioClip>>(new Map());
   const rateRef = useRef<number>(clampSpeechRate(speechRate));
+  const activeKeyRef = useRef<string | null>(null);
+  const pausedKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     const safeRate = clampSpeechRate(speechRate);
@@ -57,7 +61,25 @@ export function useAudioTTS(speechRate: number = 0.85) {
       prev.pause();
       prev.src = '';
     }
-    setState({ activeKey: null, loadingKey: null, error: null });
+    activeKeyRef.current = null;
+    pausedKeyRef.current = null;
+    setState({ activeKey: null, pausedKey: null, loadingKey: null, error: null });
+  }, []);
+
+  const togglePause = useCallback((targetKey?: string) => {
+    const active = activeKeyRef.current;
+    const audio = audioRef.current;
+    if (!active || !audio || (targetKey && active !== targetKey)) return;
+
+    if (pausedKeyRef.current === active) {
+      pausedKeyRef.current = null;
+      setState((prev) => ({ ...prev, pausedKey: null }));
+      void audio.play().catch(() => {});
+    } else {
+      audio.pause();
+      pausedKeyRef.current = active;
+      setState((prev) => ({ ...prev, pausedKey: active }));
+    }
   }, []);
 
   useEffect(() => {
@@ -87,13 +109,17 @@ export function useAudioTTS(speechRate: number = 0.85) {
       const normalized = text.trim();
       if (!normalized) return;
 
-      if (state.activeKey === key) {
-        stop();
+      if (activeKeyRef.current === key) {
+        if (pausedKeyRef.current === key) {
+          togglePause(key);
+        } else {
+          stop();
+        }
         return;
       }
 
       stop();
-      setState({ activeKey: null, loadingKey: key, error: null });
+      setState({ activeKey: null, pausedKey: null, loadingKey: key, error: null });
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -150,31 +176,44 @@ export function useAudioTTS(speechRate: number = 0.85) {
         };
         audio.onended = () => {
           if (audioRef.current !== audio) return;
-          setState({ activeKey: null, loadingKey: null, error: null });
+          activeKeyRef.current = null;
+          pausedKeyRef.current = null;
+          setState({ activeKey: null, pausedKey: null, loadingKey: null, error: null });
         };
         audio.onerror = () => {
           if (audioRef.current !== audio) return;
-          setState({ activeKey: null, loadingKey: null, error: 'خطا در پخش صدا' });
+          activeKeyRef.current = null;
+          pausedKeyRef.current = null;
+          setState({ activeKey: null, pausedKey: null, loadingKey: null, error: 'خطا در پخش صدا' });
         };
 
-        setState({ activeKey: key, loadingKey: null, error: null });
+        activeKeyRef.current = key;
+        pausedKeyRef.current = null;
+        setState({ activeKey: key, pausedKey: null, loadingKey: null, error: null });
         await audio.play();
       } catch (err: unknown) {
         window.clearTimeout(timeoutId);
         if (err instanceof DOMException && err.name === 'AbortError') {
-          setState((prev) => (prev.loadingKey === key ? { activeKey: null, loadingKey: null, error: null } : prev));
+          setState((prev) =>
+            prev.loadingKey === key
+              ? { activeKey: null, pausedKey: null, loadingKey: null, error: null }
+              : prev
+          );
           return;
         }
         const msg = err instanceof Error ? err.message : 'خطا در سرویس روخوانی اسپانیایی';
-        setState({ activeKey: null, loadingKey: null, error: msg });
+        activeKeyRef.current = null;
+        pausedKeyRef.current = null;
+        setState({ activeKey: null, pausedKey: null, loadingKey: null, error: msg });
       }
     },
-    [state.activeKey, stop]
+    [stop, togglePause]
   );
 
   return {
     ...state,
     speak,
+    togglePause,
     stop,
   };
 }

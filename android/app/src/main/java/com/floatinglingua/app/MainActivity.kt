@@ -683,7 +683,34 @@ class MainActivity : AppCompatActivity() {
                 textSize = 11f
                 setBackgroundColor(Color.parseColor("#0EA5E9"))
                 setTextColor(Color.parseColor("#090B10"))
-                setOnClickListener { ttsSpeaker.speakSpanish(item.spanish) }
+                setOnClickListener {
+                    ttsSpeaker.speakSpanish(item.spanish, item.id)
+                }
+            }
+            val pauseBtn = Button(this).apply {
+                val isPausedThis = ttsSpeaker.isTagPaused(item.id)
+                text = if (isPausedThis) "ادامه" else "پاز"
+                textSize = 11f
+                setBackgroundColor(
+                    if (isPausedThis) Color.parseColor("#F59E0B") else Color.parseColor("#334155")
+                )
+                setTextColor(
+                    if (isPausedThis) Color.parseColor("#090B10") else Color.parseColor("#F8FAFC")
+                )
+                setOnClickListener {
+                    if (ttsSpeaker.isTagActive(item.id)) {
+                        val pausedNow = ttsSpeaker.togglePause()
+                        text = if (pausedNow) "ادامه" else "پاز"
+                        setBackgroundColor(
+                            if (pausedNow) Color.parseColor("#F59E0B") else Color.parseColor("#334155")
+                        )
+                        setTextColor(
+                            if (pausedNow) Color.parseColor("#090B10") else Color.parseColor("#F8FAFC")
+                        )
+                    } else {
+                        Toast.makeText(this@MainActivity, "ابتدا «خواندن ES» را بزنید", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
             val copyBtn = Button(this).apply {
                 text = "کپی"
@@ -698,6 +725,9 @@ class MainActivity : AppCompatActivity() {
                 setBackgroundColor(Color.parseColor("#3F1D2B"))
                 setTextColor(Color.parseColor("#FDA4AF"))
                 setOnClickListener {
+                    if (ttsSpeaker.isTagActive(item.id)) {
+                        ttsSpeaker.stop()
+                    }
                     repository.deleteTranscript(item.id)
                     renderArchiveList()
                     Toast.makeText(this@MainActivity, "از آرشیو حذف شد", Toast.LENGTH_SHORT).show()
@@ -708,6 +738,7 @@ class MainActivity : AppCompatActivity() {
                 marginEnd = (6 * density).toInt()
             }
             btnRow.addView(speakBtn, btnParams)
+            btnRow.addView(pauseBtn, btnParams)
             btnRow.addView(copyBtn, btnParams)
             btnRow.addView(delBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 

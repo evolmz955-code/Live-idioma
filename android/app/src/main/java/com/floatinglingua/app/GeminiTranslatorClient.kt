@@ -6,6 +6,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -41,6 +44,14 @@ class GeminiTranslatorClient(
     private val apiKey: String,
     private val backendUrlProvider: () -> String = { "" }
 ) {
+    interface LiveStreamListener {
+        fun onReady()
+        fun onInterim(text: String)
+        fun onCaption(caption: BilingualCaption)
+        fun onError(message: String)
+        fun onClosed(isError: Boolean)
+    }
+
     private val wordCache = ConcurrentHashMap<String, WordMeaningInfo>()
 
     private val client = OkHttpClient.Builder()
@@ -50,7 +61,71 @@ class GeminiTranslatorClient(
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
 
+    private val wsClient = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+
     private val modelOrder = listOf("gemini-3.1-flash-lite", "gemini-4-hydrogen")
+
+    fun hasBackendUrl(): Boolean {
+        val baseUrl = backendUrlProvider().trim().trim('"', '\'').trimEnd('/')
+        return (baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) && !baseUrl.contains("ais-dev-")
+    }
+
+    fun openLiveTranslateSocket(listener: LiveStreamListener): WebSocket? {
+        val baseUrl = backendUrlProvider().trim().trim('"', '\'').trimEnd('/')
+        if ((!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://")) || baseUrl.contains("ais-dev-")) {
+            return null
+        }
+        val wsUrl = when {
+            baseUrl.startsWith("https://") -> "wss://" + baseUrl.removePrefix("https://") + "/ws/live-translate"
+            else -> "ws://" + baseUrl.removePrefix("http://") + "/ws/live-translate"
+        }
+        val request = Request.Builder().url(wsUrl).build()
+        return wsClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                try {
+                    val json = JSONObject(text)
+                    when (json.optString("type")) {
+                        "ready" -> listener.onReady()
+                        "interim" -> {
+                            val interimText = json.optString("text", "").trim()
+                            if (interimText.isNotEmpty()) listener.onInterim(interimText)
+                        }
+                        "caption" -> {
+                            val detected = json.optString("detectedLanguage", "خودکار").trim()
+                            val es = json.optString("spanish", "").trim()
+                            val fa = json.optString("persian", "").trim()
+                            val heard = json.optString("heardText", "").trim()
+                            if (es.isNotBlank() && fa.isNotBlank()) {
+                                listener.onCaption(BilingualCaption(detected, es, fa, heard))
+                            }
+                        }
+                        "error" -> {
+                            listener.onError(json.optString("message", "خطا در اتصال زنده"))
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                listener.onClosed(code != 1000)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val msg = t.localizedMessage ?: "قطع ارتباط با سرور ترجمه زنده"
+                listener.onError(msg)
+                listener.onClosed(true)
+            }
+        })
+    }
 
     fun checkBackendHealth(rawUrl: String): Pair<Boolean, String> {
         val baseUrl = rawUrl.trim().trim('"', '\'').trimEnd('/')
@@ -124,6 +199,10 @@ class GeminiTranslatorClient(
                 is TranslationOutcome.NoSpeech -> return TranslationOutcome.NoSpeech
                 is TranslationOutcome.Error -> backendError = proxyResult.message
             }
+        }
+
+        if (backendError != null && (backendError.contains("429") || backendError.contains("سقف") || backendError.contains("Deploy"))) {
+            return TranslationOutcome.Error(backendError)
         }
 
         if (!hasValidKey) {
@@ -310,6 +389,8 @@ class GeminiTranslatorClient(
                         } else {
                             TranslationOutcome.Success(BilingualCaption(detected, es, fa, heard))
                         }
+                    } else if (response.code == 429) {
+                        return TranslationOutcome.Error("سقف درخواست موقتاً پر شد (429)")
                     } else {
                         val serverErr = try { JSONObject(raw).optString("error", "") } catch (_: Exception) { "" }
                         return TranslationOutcome.Error(serverErr.ifBlank { "خطای سرور ترجمه (${response.code})" })

@@ -61,9 +61,154 @@ class AudioCaptureHelper(
     }
 
     @SuppressLint("MissingPermission")
+    fun streamRawPcm16Frames(
+        frameDurationMs: Long = 160L,
+        useMic: Boolean,
+        shouldContinue: () -> Boolean,
+        isPaused: () -> Boolean,
+        onFrame: (pcm16k: ByteArray, isActiveSpeech: Boolean, isDigitalSilence: Boolean) -> Unit
+    ) {
+        var recorder: AudioRecord? = null
+        var captureRate = targetSampleRate
+        var minBuf = 4096
+
+        if (useMic) {
+            val rawMinBuf = AudioRecord.getMinBufferSize(
+                targetSampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            minBuf = if (rawMinBuf > 0) rawMinBuf else 4096
+            recorder = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    targetSampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 4
+                )
+            } catch (_: Exception) {
+                null
+            }
+            if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder?.release()
+                recorder = try {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        targetSampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf * 4
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        } else {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+            val projection = mediaProjection ?: return
+            val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .excludeUid(Process.myUid())
+                .build()
+
+            for (candidateRate in listOf(16000, 48000, 44100)) {
+                val rawMinBuf = AudioRecord.getMinBufferSize(
+                    candidateRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                val safeMin = if (rawMinBuf > 0) rawMinBuf else 4096
+                val fmt = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(candidateRate)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build()
+                val candidate = try {
+                    AudioRecord.Builder()
+                        .setAudioFormat(fmt)
+                        .setBufferSizeInBytes(safeMin * 4)
+                        .setAudioPlaybackCaptureConfig(config)
+                        .build()
+                } catch (_: Exception) {
+                    null
+                }
+                if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    recorder = candidate
+                    captureRate = candidateRate
+                    minBuf = safeMin
+                    break
+                } else {
+                    candidate?.release()
+                }
+            }
+        }
+
+        val activeRecorder = recorder ?: return
+        if (activeRecorder.state != AudioRecord.STATE_INITIALIZED) {
+            activeRecorder.release()
+            return
+        }
+
+        val readBuf = ByteArray(minBuf.coerceAtMost(4096))
+        val targetFrameBytes = (((captureRate * 2L * frameDurationMs) / 1000L).toInt() and -2).coerceAtLeast(640)
+        val pcmAccumulator = ByteArrayOutputStream(targetFrameBytes * 2)
+
+        try {
+            activeRecorder.startRecording()
+            while (shouldContinue()) {
+                val read = activeRecorder.read(readBuf, 0, readBuf.size)
+                if (isPaused()) {
+                    pcmAccumulator.reset()
+                    continue
+                }
+                if (read > 0) {
+                    pcmAccumulator.write(readBuf, 0, read)
+                }
+                if (pcmAccumulator.size() >= targetFrameBytes) {
+                    val rawFrame = pcmAccumulator.toByteArray()
+                    pcmAccumulator.reset()
+                    val pcm16k = resamplePcm16(rawFrame, captureRate, targetSampleRate)
+                    val sampleCount = pcm16k.size / 2
+                    if (sampleCount > 0) {
+                        var sumSq = 0.0
+                        var peak = 0
+                        for (i in 0 until sampleCount) {
+                            val low = pcm16k[i * 2].toInt() and 0xFF
+                            val high = pcm16k[i * 2 + 1].toInt()
+                            val sample = (high shl 8) or low
+                            val mag = abs(sample)
+                            if (mag > peak) peak = mag
+                            sumSq += sample.toDouble() * sample.toDouble()
+                        }
+                        val rms = sqrt(sumSq / sampleCount)
+                        val isDigitalSilence = peak == 0
+                        val isActiveSpeech = rms >= 32.0 || peak >= 180
+                        val outPcm = if (isActiveSpeech && peak in 180..9000) {
+                            val gain = (14000f / peak.toFloat()).coerceIn(1.0f, 4.5f)
+                            applyGainPcm16(pcm16k, gain)
+                        } else {
+                            pcm16k
+                        }
+                        onFrame(outPcm, isActiveSpeech, isDigitalSilence)
+                    }
+                }
+            }
+            if (activeRecorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                activeRecorder.stop()
+            }
+        } catch (_: Exception) {
+        } finally {
+            activeRecorder.release()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     fun streamPlaybackCaptureChunks(
-        chunkDurationMs: Long = 1150L,
-        overlapMs: Long = 250L,
+        chunkDurationMs: Long = 2600L,
+        overlapMs: Long = 350L,
         shouldContinue: () -> Boolean,
         isPaused: () -> Boolean,
         onChunk: (CapturedAudioChunk) -> Unit
@@ -162,8 +307,8 @@ class AudioCaptureHelper(
 
     @SuppressLint("MissingPermission")
     fun streamMicCaptureChunks(
-        chunkDurationMs: Long = 1150L,
-        overlapMs: Long = 250L,
+        chunkDurationMs: Long = 2600L,
+        overlapMs: Long = 350L,
         shouldContinue: () -> Boolean,
         isPaused: () -> Boolean,
         onChunk: (CapturedAudioChunk) -> Unit
@@ -318,11 +463,8 @@ class AudioCaptureHelper(
     }
 
     private fun buildAnalyzedChunk(rawPcm: ByteArray, captureRate: Int, durationMs: Long): CapturedAudioChunk {
-        val (outPcm, outRate) = when (captureRate) {
-            48000 -> downsamplePcm16BoxFilter(rawPcm, 3) to 16000
-            44100 -> downsamplePcm16BoxFilter(rawPcm, 2) to 22050
-            else -> rawPcm to captureRate
-        }
+        val outPcm = resamplePcm16(rawPcm, captureRate, targetSampleRate)
+        val outRate = targetSampleRate
         val sampleCount = outPcm.size / 2
         val frameSamples = (outRate / 50).coerceAtLeast(160) // 20ms frame
         var sumSq = 0.0
@@ -369,6 +511,31 @@ class AudioCaptureHelper(
             isLikelySpeech = isLikelySpeech,
             durationMs = durationMs
         )
+    }
+
+    private fun resamplePcm16(pcm: ByteArray, srcRate: Int, dstRate: Int): ByteArray {
+        if (srcRate == dstRate || pcm.size < 4) return pcm
+        if (srcRate == 48000 && dstRate == 16000) return downsamplePcm16BoxFilter(pcm, 3)
+
+        val srcSamples = pcm.size / 2
+        val dstSamples = ((srcSamples.toLong() * dstRate) / srcRate).toInt().coerceAtLeast(1)
+        val out = ByteArray(dstSamples * 2)
+        for (i in 0 until dstSamples) {
+            val srcPos = (i.toDouble() * srcRate.toDouble()) / dstRate.toDouble()
+            val idx0 = srcPos.toInt().coerceIn(0, srcSamples - 1)
+            val idx1 = (idx0 + 1).coerceIn(0, srcSamples - 1)
+            val frac = srcPos - idx0
+            val l0 = pcm[idx0 * 2].toInt() and 0xFF
+            val h0 = pcm[idx0 * 2 + 1].toInt()
+            val s0 = (h0 shl 8) or l0
+            val l1 = pcm[idx1 * 2].toInt() and 0xFF
+            val h1 = pcm[idx1 * 2 + 1].toInt()
+            val s1 = (h1 shl 8) or l1
+            val interp = (s0 + (s1 - s0) * frac).toInt().coerceIn(-32768, 32767)
+            out[i * 2] = (interp and 0xFF).toByte()
+            out[i * 2 + 1] = ((interp shr 8) and 0xFF).toByte()
+        }
+        return out
     }
 
     private fun downsamplePcm16BoxFilter(pcm: ByteArray, factor: Int): ByteArray {

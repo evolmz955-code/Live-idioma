@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { BookOpen, Copy, Download, Search, Trash2, Volume2, X } from 'lucide-react';
+import { BookOpen, Copy, Download, Pause, Play, Search, Trash2, Volume2, X } from 'lucide-react';
 import type { SavedTranscript, SourcePlatform } from '../types/translator';
 import { copyTextToClipboard } from '../utils/clipboardUtils';
 import {
@@ -22,7 +22,9 @@ interface SavedArchiveViewProps {
   onCopyNotification: (message: string) => void;
   ttsLoadingKey: string | null;
   ttsActiveKey: string | null;
+  ttsPausedKey?: string | null;
   onSpeak: (text: string, key: string) => void;
+  onTogglePauseTts?: (key?: string) => void;
 }
 
 const FILTER_OPTIONS: Array<{ value: SourcePlatform | 'All'; label: string }> = [
@@ -41,7 +43,9 @@ export const SavedArchiveView: React.FC<SavedArchiveViewProps> = ({
   onCopyNotification,
   ttsLoadingKey,
   ttsActiveKey,
+  ttsPausedKey = null,
   onSpeak,
+  onTogglePauseTts,
 }) => {
   const [query, setQuery] = useState('');
   const [sourceFilter, setSourceFilter] = useState<SourcePlatform | 'All'>('All');
@@ -407,6 +411,31 @@ export const SavedArchiveView: React.FC<SavedArchiveViewProps> = ({
                     >
                       <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{ttsLoadingKey === esKey ? '...' : 'خواندن ES'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onTogglePauseTts?.(esKey)}
+                      disabled={ttsActiveKey !== esKey}
+                      aria-label={
+                        ttsPausedKey === esKey
+                          ? `ادامه خواندن ${item.title}`
+                          : `پاز خواندن ${item.title}`
+                      }
+                      className={`flex min-h-[38px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-colors ${
+                        ttsPausedKey === esKey
+                          ? 'bg-amber-500 text-slate-950'
+                          : ttsActiveKey === esKey
+                          ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                          : 'cursor-not-allowed bg-white/5 text-slate-500 opacity-50'
+                      }`}
+                    >
+                      {ttsPausedKey === esKey ? (
+                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>{ttsPausedKey === esKey ? 'ادامه' : 'پاز'}</span>
                     </button>
 
                     <button
